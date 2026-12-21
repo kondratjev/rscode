@@ -90,9 +90,11 @@ impl Workbench {
             let parts: Vec<&str> = label.split('/').collect();
             let mut children = Vec::with_capacity(parts.len() * 2);
             for (index, part) in parts.iter().enumerate() {
-                children.push(div().whitespace_nowrap().child((*part).to_string()));
+                // Each segment shrinks within the flex box, so the parent's ellipsis reaches the text
+                // instead of the box clipping full-width segments.
+                children.push(div().min_w_0().truncate().child((*part).to_string()));
                 if index + 1 < parts.len() {
-                    children.push(div().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
+                    children.push(div().flex_shrink_0().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
                 }
             }
             label_box.flex().overflow_hidden().text_ellipsis().children(children)

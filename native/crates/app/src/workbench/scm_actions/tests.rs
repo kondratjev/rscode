@@ -420,10 +420,12 @@ fn the_changes_tree_aligns_a_files_icon_with_a_folders_icon(cx: &mut TestAppCont
         workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
     });
     cx.run_until_parked();
-    let folder = cx.debug_bounds("scm-folder-0-2-lib/sub-icon").expect("the tree shows the lib folder's icon");
+    // The folder row's selectors carry the path's display form, platform separator included.
+    let folder_icon = if cfg!(windows) { "scm-folder-0-2-lib\\sub-icon" } else { "scm-folder-0-2-lib/sub-icon" };
+    let folder = cx.debug_bounds(folder_icon).expect("the tree shows the lib folder's icon");
     let file = cx.debug_bounds("scm-resource-icon-0-2-2").expect("the tree shows the root file's icon");
     assert_eq!(f32::from(file.origin.x - folder.origin.x), 0., "a file's icon lines up with a folder's icon at the same depth");
-    let folder_badge = cx.debug_bounds("scm-folder-badge-0-2-lib/sub").expect("the folder shows its bubbling children");
+    let folder_badge = cx.debug_bounds(if cfg!(windows) { "scm-folder-badge-0-2-lib\\sub" } else { "scm-folder-badge-0-2-lib/sub" }).expect("the folder shows its bubbling children");
     let file_badge = cx.debug_bounds("scm-resource-badge-0-2-2").expect("the file shows its status letter");
     assert_eq!(folder_badge.origin.x, file_badge.origin.x, "the folder bubble lines up with the file status box");
     assert_eq!((f32::from(folder_badge.size.width), f32::from(folder_badge.size.height)), (16., 16.), "the folder bubble takes the 16px trailing box");
@@ -436,7 +438,7 @@ fn the_changes_tree_aligns_a_files_icon_with_a_folders_icon(cx: &mut TestAppCont
         cx.notify();
     });
     cx.run_until_parked();
-    let wider = cx.debug_bounds("scm-folder-0-2-lib/sub-icon").expect("the folder icon redraws at the wider indent");
+    let wider = cx.debug_bounds(folder_icon).expect("the folder icon redraws at the wider indent");
     assert_eq!(f32::from(wider.origin.x - folder.origin.x), 4., "workbench.tree.indent sets the tree indent per level");
 }
 
