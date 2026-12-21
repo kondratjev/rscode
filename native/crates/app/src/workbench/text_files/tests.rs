@@ -187,8 +187,17 @@ fn a_visible_alias_into_the_workspace_reloads_from_the_folder_watch_event(cx: &m
     workbench.update(cx, |workbench, cx| {
         workbench.files_changed(vec![Change { path: workspace_dir.join("real.txt"), kind: ChangeType::Updated }], cx);
     });
+    cx.run_until_parked();
     let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &alias_file).unwrap().document().lines.clone());
     assert_eq!(lines, ["new"], "the alias model reloads from the folder watch's event");
+    // A deleted target resolves through its parent, which still exists, and orphans the alias model.
+    std::fs::remove_file(workspace_dir.join("real.txt")).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: workspace_dir.join("real.txt"), kind: ChangeType::Deleted }], cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.text_files.orphaned.contains(&alias_file)), "the deleted target orphans the alias model");
     // A plain outside file is still watched flat.
     let outside = dir.join("outside.txt");
     workbench.update(cx, |workbench, _| {
