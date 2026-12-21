@@ -95,7 +95,7 @@ impl Workbench {
                     children.push(div().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
                 }
             }
-            label_box.flex().overflow_hidden().children(children)
+            label_box.flex().overflow_hidden().text_ellipsis().children(children)
         } else {
             label_box.truncate().child(label)
         };
