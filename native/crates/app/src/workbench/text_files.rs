@@ -969,8 +969,8 @@ impl Workbench {
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the out-of-workspace resources of the active editor of every
-    /// visible group are watched. Both sides of a diff editor, a side by side editor's secondary side and a
-    /// notebook's file are included.
+    /// visible group are watched. Both sides of a diff editor, every file's sides of a multi diff editor, the
+    /// merge editor's four inputs, a side by side editor's secondary side and a notebook's file are included.
     pub(super) fn visible_disk_resources(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = Vec::new();
         let add = |path: PathBuf, paths: &mut Vec<PathBuf>| {
@@ -981,6 +981,24 @@ impl Workbench {
         let collect = |tab: &OpenEditor, paths: &mut Vec<PathBuf>| {
             if let Some(diff) = self.editors.diffs.get(&tab.model_id) {
                 for side in [&diff.original, &diff.modified] {
+                    if on_disk(&side.scheme) {
+                        add(side.path.clone(), paths);
+                    }
+                }
+                return;
+            }
+            if let Some(multi) = self.editors.multi_diffs.get(&tab.model_id) {
+                for file in &multi.files {
+                    for side in [&file.original, &file.modified].into_iter().flatten() {
+                        if on_disk(&side.scheme) {
+                            add(side.path.clone(), paths);
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(merge) = self.editors.merges.get(&tab.model_id) {
+                for side in [&merge.base, &merge.input1.side, &merge.input2.side, &merge.result] {
                     if on_disk(&side.scheme) {
                         add(side.path.clone(), paths);
                     }

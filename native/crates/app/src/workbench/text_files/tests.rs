@@ -96,6 +96,31 @@ fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContex
     cx.run_until_parked();
     let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
     assert!(paths.contains(&notebook), "the notebook file is watched instead of its focused cell: {paths:?}");
+    // A multi diff tab's own document has a non-file scheme; every file's sides are watched instead.
+    let resources = json!([{ "originalUri": uri(&original), "modifiedUri": uri(&modified) }]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![json!({ "title": "Changes", "resources": resources })], window, cx));
+    });
+    cx.run_until_parked();
+    let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
+    assert!(paths.contains(&original) && paths.contains(&modified), "the multi diff's sides are watched: {paths:?}");
+    // A merge editor tab likewise watches its base, both inputs and its result.
+    let merge_files: Vec<PathBuf> = ["base", "input1", "input2", "result"].iter().map(|name| dir.join(format!("{name}.txt"))).collect();
+    for file in &merge_files {
+        std::fs::write(file, "text").unwrap();
+    }
+    workbench.update(cx, |workbench, _| {
+        let side = |path: &Path| crate::diff_editor::Side { scheme: "file".into(), path: path.to_path_buf() };
+        let input = |path: &Path| crate::merge_editor::InputData { side: side(path), title: None, description: None, detail: None };
+        let settings = workbench.settings.lock().unwrap();
+        let entry = crate::editor::TextDocument::from_text(crate::merge_editor::MERGE_EDITOR_SCHEME, Path::new("/merge-test"), "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        let input = crate::merge_editor::MergeInput::new(side(&merge_files[0]), input(&merge_files[1]), input(&merge_files[2]), side(&merge_files[3]), Vec::new());
+        workbench.editors.open_merge(entry, input, false);
+    });
+    cx.run_until_parked();
+    let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
+    assert!(merge_files.iter().all(|file| paths.contains(file)), "the merge editor's four inputs are watched: {paths:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
