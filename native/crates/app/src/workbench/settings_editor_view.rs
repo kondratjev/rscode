@@ -690,7 +690,6 @@ impl Workbench {
 
     fn write_setting(&mut self, index: usize, value: Option<Value>, manual_reset: bool, cx: &mut Context<Self>) {
         self.write_setting_value(index, value, manual_reset, cx);
-        self.settings_editor_configuration_changed(cx);
     }
 
     /// `updateChangedSetting`: the default value in the user tab resets the setting instead of writing it.
@@ -738,7 +737,7 @@ impl Workbench {
         let result = self.settings.lock().unwrap().update_value(&key, value.as_ref(), target, folder.as_deref(), &overrides);
         match result {
             Ok(change) if !change.is_empty() => self.configuration_changed(&change, before, cx),
-            Ok(_) => {}
+            Ok(_) => self.settings_editor_configuration_changed(cx),
             Err(error) => eprintln!("writing {key}: {error}"),
         }
     }
@@ -748,7 +747,7 @@ impl Workbench {
         let result = self.settings.lock().unwrap().update_layout_value(key, value, Some(id), overrides);
         match result {
             Ok(change) if !change.is_empty() => self.configuration_changed(&change, before, cx),
-            Ok(_) => {}
+            Ok(_) => self.settings_editor_configuration_changed(cx),
             Err(error) => self.layout_write_error(id, error),
         }
     }

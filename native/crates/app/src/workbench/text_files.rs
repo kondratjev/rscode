@@ -968,30 +968,61 @@ impl Workbench {
         .detach();
     }
 
-    /// editorService.ts `handleVisibleEditorsChange`: the visible file outside the folders is watched alone. A file is
+    /// editorService.ts `handleVisibleEditorsChange`: the out-of-workspace resources of the active editor of every
+    /// visible group are watched. A group's active side by side editor also watches its secondary side.
+    pub(super) fn visible_disk_resources(&self) -> Vec<PathBuf> {
+        let groups: Vec<u32> = self.groups_including_modal().collect();
+        let active_tabs: Vec<u32> = groups
+            .iter()
+            .filter_map(|&group| {
+                let (editors, active) = self.editors.group_tabs(group);
+                active.and_then(|index| editors.get(index)).map(|editor| editor.model_id)
+            })
+            .collect();
+        let mut groups = groups;
+        groups.extend(self.editors.side_by_sides.iter().filter(|(entry, _)| active_tabs.contains(entry)).map(|(_, group)| *group));
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for group in groups {
+            let (editors, active) = self.editors.group_tabs(group);
+            let Some(tab) = active.and_then(|index| editors.get(index)) else { continue };
+            // The editor input's canonical resource: a diff editor's modified side, else the tab's document.
+            let document = self.editors.editor_model(tab).document();
+            let path = match document.scheme.as_str() {
+                // A search editor's resource is its backing file (`SearchEditorInput.resource`).
+                super::search_editor_view::SEARCH_EDITOR_SCHEME => self.search_editors.get(&document.path).and_then(|search_editor| search_editor.backing_file.clone()),
+                scheme if on_disk(scheme) => Some(document.path.clone()),
+                _ => None,
+            };
+            if let Some(path) = path
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    /// editorService.ts `handleVisibleEditorsChange`: the visible files outside the folders are watched. A file is
     /// inside a folder by URI, so a folder of another scheme, which no disk watcher covers, holds none.
     fn watch_visible_file(&mut self) {
         if self.text_files.watcher.is_none() {
             return;
         }
         let inside = |path: &Path| self.workspace().is_some_and(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path()).any(|folder| path.starts_with(folder)));
-        // A search editor's resource is its backing file (`SearchEditorInput.resource`).
-        let visible = self.editors.active().and_then(|editor| match editor.document().scheme.as_str() {
-            super::search_editor_view::SEARCH_EDITOR_SCHEME => self.search_editors.get(&editor.document().path).and_then(|search_editor| search_editor.backing_file.clone()),
-            scheme if on_disk(scheme) => Some(editor.document().path.clone()),
-            _ => None,
-        });
-        let visible = visible.filter(|path| !inside(path));
+        let visible: Vec<PathBuf> = self.visible_disk_resources().into_iter().filter(|path| !inside(path)).collect();
         let text_files = &mut self.text_files;
         let watcher = text_files.watcher.as_mut().expect("started above");
         text_files.watched_files.retain(|path, id| {
-            let keep = Some(path) == visible.as_ref();
+            let keep = visible.contains(path);
             if !keep {
                 watcher.queue_unwatch(*id);
             }
             keep
         });
-        if let Some(path) = visible.filter(|path| !text_files.watched_files.contains_key(path)) {
+        for path in visible {
+            if text_files.watched_files.contains_key(&path) {
+                continue;
+            }
             // Queued behind the folders' watches, which hold the watcher until their walk ends.
             text_files.next_watch += 1;
             watcher.queue_watch(text_files.next_watch, path.clone(), false, Vec::new());
