@@ -64,6 +64,37 @@ fn active_text(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) 
     })
 }
 
+/// editorService.ts `handleVisibleEditorsChange`: a visible diff watches both resources, and a notebook tab
+/// watches its notebook file rather than its focused cell.
+#[gpui::test]
+fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("visible-resources", "{}", cx);
+    let original = dir.join("original.txt");
+    let modified = dir.join("modified.txt");
+    let notebook = dir.join("note.ipynb");
+    std::fs::write(&original, "one").unwrap();
+    std::fs::write(&modified, "two").unwrap();
+    std::fs::write(&notebook, "{}").unwrap();
+    let uri = |path: &Path| crate::editor::uri_value("file", path);
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("_workbench.diff", vec![uri(&original), uri(&modified)], window, cx));
+    });
+    cx.run_until_parked();
+    let diff_paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
+    assert!(diff_paths.contains(&original), "the diff's original side is watched: {diff_paths:?}");
+    assert!(diff_paths.contains(&modified), "the diff's modified side is watched: {diff_paths:?}");
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text(crate::notebook::NOTEBOOK_EDITOR_SCHEME, &notebook, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+    });
+    cx.run_until_parked();
+    let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
+    assert!(paths.contains(&notebook), "the notebook file is watched instead of its focused cell: {paths:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn new_untitled_files_are_named_by_their_first_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("untitled", "{}", cx);

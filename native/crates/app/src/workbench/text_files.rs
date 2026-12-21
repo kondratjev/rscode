@@ -927,7 +927,7 @@ impl Workbench {
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
         self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
-        self.watch_visible_file();
+        self.watch_visible_files();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
             self.warn_large_file();
@@ -957,7 +957,7 @@ impl Workbench {
         }
         self.file_changes.set_workspace_watcher(&watcher);
         self.text_files.watcher = Some(watcher);
-        self.watch_visible_file();
+        self.watch_visible_files();
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx)).is_err() {
@@ -969,23 +969,29 @@ impl Workbench {
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the out-of-workspace resources of the active editor of every
-    /// visible group are watched. A group's active side by side editor also watches its secondary side.
+    /// visible group are watched. Both sides of a diff editor, a side by side editor's secondary side and a
+    /// notebook's file are included.
     pub(super) fn visible_disk_resources(&self) -> Vec<PathBuf> {
-        let groups: Vec<u32> = self.groups_including_modal().collect();
-        let active_tabs: Vec<u32> = groups
-            .iter()
-            .filter_map(|&group| {
-                let (editors, active) = self.editors.group_tabs(group);
-                active.and_then(|index| editors.get(index)).map(|editor| editor.model_id)
-            })
-            .collect();
-        let mut groups = groups;
-        groups.extend(self.editors.side_by_sides.iter().filter(|(entry, _)| active_tabs.contains(entry)).map(|(_, group)| *group));
         let mut paths: Vec<PathBuf> = Vec::new();
-        for group in groups {
-            let (editors, active) = self.editors.group_tabs(group);
-            let Some(tab) = active.and_then(|index| editors.get(index)) else { continue };
-            // The editor input's canonical resource: a diff editor's modified side, else the tab's document.
+        let add = |path: PathBuf, paths: &mut Vec<PathBuf>| {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        };
+        let collect = |tab: &OpenEditor, paths: &mut Vec<PathBuf>| {
+            if let Some(diff) = self.editors.diffs.get(&tab.model_id) {
+                for side in [&diff.original, &diff.modified] {
+                    if on_disk(&side.scheme) {
+                        add(side.path.clone(), paths);
+                    }
+                }
+                return;
+            }
+            // A notebook tab's own document is the notebook file; `editor_model` returns its focused cell.
+            if tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
+                add(tab.document().path.clone(), paths);
+                return;
+            }
             let document = self.editors.editor_model(tab).document();
             let path = match document.scheme.as_str() {
                 // A search editor's resource is its backing file (`SearchEditorInput.resource`).
@@ -993,10 +999,17 @@ impl Workbench {
                 scheme if on_disk(scheme) => Some(document.path.clone()),
                 _ => None,
             };
-            if let Some(path) = path
-                && !paths.contains(&path)
+            if let Some(path) = path {
+                add(path, paths);
+            }
+        };
+        for group in self.groups_including_modal() {
+            let Some(tab) = self.editors.group_active_tab(group) else { continue };
+            collect(tab, &mut paths);
+            if let Some(side) = self.editors.side_by_sides.get(&tab.model_id)
+                && let Some(side_tab) = self.editors.group_active_tab(*side)
             {
-                paths.push(path);
+                collect(side_tab, &mut paths);
             }
         }
         paths
@@ -1004,7 +1017,7 @@ impl Workbench {
 
     /// editorService.ts `handleVisibleEditorsChange`: the visible files outside the folders are watched. A file is
     /// inside a folder by URI, so a folder of another scheme, which no disk watcher covers, holds none.
-    fn watch_visible_file(&mut self) {
+    fn watch_visible_files(&mut self) {
         if self.text_files.watcher.is_none() {
             return;
         }

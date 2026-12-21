@@ -684,16 +684,12 @@ impl Workbench {
         let setting = &self.settings_editor.model.settings[*index];
         if let Ok(value) = parse_typed_value(&setting.schema, value_type(setting), &input.value) {
             let index = *index;
-            self.write_setting_value(index, Some(value), false, cx);
+            self.write_setting(index, Some(value), false, cx);
         }
     }
 
-    fn write_setting(&mut self, index: usize, value: Option<Value>, manual_reset: bool, cx: &mut Context<Self>) {
-        self.write_setting_value(index, value, manual_reset, cx);
-    }
-
     /// `updateChangedSetting`: the default value in the user tab resets the setting instead of writing it.
-    fn write_setting_value(&mut self, index: usize, value: Option<Value>, manual_reset: bool, cx: &mut Context<Self>) {
+    fn write_setting(&mut self, index: usize, value: Option<Value>, manual_reset: bool, cx: &mut Context<Self>) {
         let layout = self.settings_editor.writing_layout.take().or_else(|| self.active_layout_settings_id());
         let editor = &self.settings_editor;
         let key = editor.model.settings[index].key.clone();
@@ -705,13 +701,17 @@ impl Workbench {
         let manual = workspace_target || target == Target::Layout || language.is_some();
         // A change of the settings of a named layout is dropped if another named layout, or none, became active meanwhile.
         if target == Target::Layout && layout != self.active_layout_settings_id() {
+            self.settings_editor_configuration_changed(cx);
             return;
         }
         let primitive = value.as_ref().is_some_and(|value| !value.is_object() && !value.is_array());
         let value = if !manual && !manual_reset && primitive && value.as_ref() == Some(&editor.inspections[index].default_value) { None } else { value };
         let overrides: Vec<String> = language.into_iter().collect();
         if target == Target::Layout {
-            let Some(id) = layout else { return };
+            let Some(id) = layout else {
+                self.settings_editor_configuration_changed(cx);
+                return;
+            };
             let path = PathBuf::from(config::service::layout::layout_settings_path(&id));
             let scheme = config::service::layout::LAYOUT_SETTINGS_SCHEME;
             // settingsEditor2.ts updateChangedSetting requests handleDirtyFile: 'save'.
@@ -720,6 +720,7 @@ impl Workbench {
                 let content = model.document().lines.join("\n");
                 if let Err(error) = config::service::layout::validate_layout_content(&content) {
                     self.layout_write_error(&id, error);
+                    self.settings_editor_configuration_changed(cx);
                     return;
                 }
                 let saved = self.save_model(scheme.into(), path, super::auto_save::SaveReason::Explicit, cx);
@@ -738,7 +739,10 @@ impl Workbench {
         match result {
             Ok(change) if !change.is_empty() => self.configuration_changed(&change, before, cx),
             Ok(_) => self.settings_editor_configuration_changed(cx),
-            Err(error) => eprintln!("writing {key}: {error}"),
+            Err(error) => {
+                eprintln!("writing {key}: {error}");
+                self.settings_editor_configuration_changed(cx);
+            }
         }
     }
 
@@ -748,7 +752,10 @@ impl Workbench {
         match result {
             Ok(change) if !change.is_empty() => self.configuration_changed(&change, before, cx),
             Ok(_) => self.settings_editor_configuration_changed(cx),
-            Err(error) => self.layout_write_error(id, error),
+            Err(error) => {
+                self.layout_write_error(id, error);
+                self.settings_editor_configuration_changed(cx);
+            }
         }
     }
 
