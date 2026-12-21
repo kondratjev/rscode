@@ -97,13 +97,23 @@ fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContex
     let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
     assert!(paths.contains(&notebook), "the notebook file is watched instead of its focused cell: {paths:?}");
     // A multi diff tab's own document has a non-file scheme; every file's sides are watched instead.
-    let resources = json!([{ "originalUri": uri(&original), "modifiedUri": uri(&modified) }]);
+    let extra_a = dir.join("extra-a.txt");
+    let extra_b = dir.join("extra-b.txt");
+    std::fs::write(&extra_a, "a").unwrap();
+    std::fs::write(&extra_b, "b").unwrap();
+    let resources = json!([
+        { "originalUri": uri(&original), "modifiedUri": uri(&modified) },
+        { "originalUri": uri(&extra_a), "modifiedUri": uri(&extra_b) },
+        { "originalUri": uri(&original), "modifiedUri": uri(&modified) },
+    ]);
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.execute_command("_workbench.openMultiDiffEditor", vec![json!({ "title": "Changes", "resources": resources })], window, cx));
     });
     cx.run_until_parked();
     let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
     assert!(paths.contains(&original) && paths.contains(&modified), "the multi diff's sides are watched: {paths:?}");
+    assert!(paths.contains(&extra_a) && paths.contains(&extra_b), "every multi diff file's sides are watched: {paths:?}");
+    assert_eq!(paths.iter().filter(|path| *path == &original).count(), 1, "a repeated multi diff file is collected once: {paths:?}");
     // A merge editor tab likewise watches its base, both inputs and its result.
     let merge_files: Vec<PathBuf> = ["base", "input1", "input2", "result"].iter().map(|name| dir.join(format!("{name}.txt"))).collect();
     for file in &merge_files {
@@ -121,6 +131,61 @@ fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContex
     cx.run_until_parked();
     let paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
     assert!(merge_files.iter().all(|file| paths.contains(file)), "the merge editor's four inputs are watched: {paths:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A visible editor whose file the UNC policy refuses (its open failed into a placeholder) must not hand the
+/// denied path to the watcher, which would canonicalize it before any authorization check.
+#[gpui::test]
+fn a_visible_unc_path_the_policy_refuses_is_not_watched(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("unc-watch", "{}", cx);
+    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    let denied = PathBuf::from(r"\\host\share\denied.txt");
+    files::unc::restrict_unc_access_on_this_thread(Some(&[]));
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &denied, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+        workbench.text_files_editors_changed();
+    });
+    files::unc::restrict_unc_access_on_this_thread(None);
+    let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
+    assert!(!watched.contains(&denied), "the refused UNC path is not watched: {watched:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A visible file outside the folders lexically but inside one through a link is already covered by the recursive
+/// folder watch; watching the alias flat would take its events.
+#[cfg(unix)]
+#[gpui::test]
+fn a_visible_alias_into_the_workspace_is_not_watched(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("alias-watch", "{}", cx);
+    let workspace_dir = dir.join("ws");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::write(workspace_dir.join("real.txt"), "real").unwrap();
+    std::fs::write(dir.join("outside.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(&workspace_dir, dir.join("alias")).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.folder = Some(crate::explorer::FileTree::new(config::workspace::Workspace::folder(workspace_dir.clone()), workbench.settings.clone()));
+        workbench.start_file_watcher(cx);
+    });
+    let mut open = |path: &Path| {
+        workbench.update(cx, |workbench, _| {
+            let settings = workbench.settings.lock().unwrap();
+            let document = crate::editor::TextDocument::from_text("file", path, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+            drop(settings);
+            workbench.editors.open(document, false);
+            workbench.text_files_editors_changed();
+        });
+    };
+    let alias_file = dir.join("alias").join("real.txt");
+    open(&alias_file);
+    let outside = dir.join("outside.txt");
+    open(&outside);
+    let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
+    assert!(!watched.contains(&alias_file), "the alias into the workspace is not watched flat: {watched:?}");
+    assert!(watched.contains(&outside), "a plain outside file is watched: {watched:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

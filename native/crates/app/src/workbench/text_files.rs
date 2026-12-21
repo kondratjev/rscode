@@ -973,16 +973,17 @@ impl Workbench {
     /// merge editor's four inputs, a side by side editor's secondary side and a notebook's file are included.
     pub(super) fn visible_disk_resources(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = Vec::new();
-        let add = |path: PathBuf, paths: &mut Vec<PathBuf>| {
-            if !paths.contains(&path) {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let add = |path: PathBuf, paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
+            if seen.insert(path.clone()) {
                 paths.push(path);
             }
         };
-        let collect = |tab: &OpenEditor, paths: &mut Vec<PathBuf>| {
+        let collect = |tab: &OpenEditor, paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
             if let Some(diff) = self.editors.diffs.get(&tab.model_id) {
                 for side in [&diff.original, &diff.modified] {
                     if on_disk(&side.scheme) {
-                        add(side.path.clone(), paths);
+                        add(side.path.clone(), paths, seen);
                     }
                 }
                 return;
@@ -991,7 +992,7 @@ impl Workbench {
                 for file in &multi.files {
                     for side in [&file.original, &file.modified].into_iter().flatten() {
                         if on_disk(&side.scheme) {
-                            add(side.path.clone(), paths);
+                            add(side.path.clone(), paths, seen);
                         }
                     }
                 }
@@ -1000,7 +1001,7 @@ impl Workbench {
             if let Some(merge) = self.editors.merges.get(&tab.model_id) {
                 for side in [&merge.base, &merge.input1.side, &merge.input2.side, &merge.result] {
                     if on_disk(&side.scheme) {
-                        add(side.path.clone(), paths);
+                        add(side.path.clone(), paths, seen);
                     }
                 }
                 return;
@@ -1012,7 +1013,7 @@ impl Workbench {
                     && let Ok((scheme, path)) = super::host_requests::uri_parts(&model.uri)
                     && on_disk(scheme)
                 {
-                    add(path, paths);
+                    add(path, paths, seen);
                 }
                 return;
             }
@@ -1024,16 +1025,16 @@ impl Workbench {
                 _ => None,
             };
             if let Some(path) = path {
-                add(path, paths);
+                add(path, paths, seen);
             }
         };
         for group in self.groups_including_modal() {
             let Some(tab) = self.editors.group_active_tab(group) else { continue };
-            collect(tab, &mut paths);
+            collect(tab, &mut paths, &mut seen);
             if let Some(side) = self.editors.side_by_sides.get(&tab.model_id)
                 && let Some(side_tab) = self.editors.group_active_tab(*side)
             {
-                collect(side_tab, &mut paths);
+                collect(side_tab, &mut paths, &mut seen);
             }
         }
         paths
@@ -1045,8 +1046,17 @@ impl Workbench {
         if self.text_files.watcher.is_none() {
             return;
         }
-        let inside = |path: &Path| self.workspace().is_some_and(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path()).any(|folder| path.starts_with(folder)));
-        let visible: Vec<PathBuf> = self.visible_disk_resources().into_iter().filter(|path| !inside(path)).collect();
+        let folders: Vec<PathBuf> = self.workspace().map(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path().map(|path| path.to_path_buf())).collect()).unwrap_or_default();
+        let real_folders: Vec<PathBuf> = folders.iter().filter_map(|folder| std::fs::canonicalize(folder).ok()).collect();
+        // A visible path outside the folders lexically can still resolve into one through a link; the recursive
+        // folder watch already covers its target, and a second flat watch on the alias would take its events.
+        let inside = |path: &Path| {
+            folders.iter().any(|folder| path.starts_with(folder))
+                || (std::fs::canonicalize(path).is_ok_and(|real| real_folders.iter().any(|folder| real.starts_with(folder))))
+        };
+        // A path the UNC policy refuses (a failed editor's placeholder can carry one) never reaches the watcher,
+        // whose queue would canonicalize it before any authorization check.
+        let visible: HashSet<PathBuf> = self.visible_disk_resources().into_iter().filter(|path| files::unc::is_unc_access_allowed(path) && !inside(path)).collect();
         let text_files = &mut self.text_files;
         let watcher = text_files.watcher.as_mut().expect("started above");
         text_files.watched_files.retain(|path, id| {
@@ -1056,7 +1066,7 @@ impl Workbench {
             }
             keep
         });
-        for path in visible {
+        for path in visible.into_iter().collect::<Vec<_>>() {
             if text_files.watched_files.contains_key(&path) {
                 continue;
             }
