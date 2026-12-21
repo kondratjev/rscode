@@ -137,6 +137,23 @@ fn fit_preview_tabs_truncate_long_labels_without_losing_their_accessible_name(cx
     }
 }
 
+/// An explicit `workbench.experimental.modernUI: false` changes no tab geometry: compact pinned tabs stay
+/// 28px and the connected tab style stays connected (the Legacy 38px compact width and pill fallback are gone).
+#[gpui::test]
+fn explicit_modern_ui_false_keeps_the_modern_tab_geometry(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("modern-ui-false", &[LONG, SHORT], cx);
+    tabs.wb.update(tabs.cx, |wb, _| wb.editors.stick(0));
+    tabs.set(json!({"workbench.editor.pinnedTabSizing": "compact"}));
+    for style in STYLES {
+        tabs.style(style);
+        tabs.set(json!({"workbench.experimental.modernUI": false}));
+        let connected = tabs.wb.read_with(tabs.cx, |wb, _| wb.connected_editor_tabs());
+        assert_eq!(connected, style == "connected", "{style}");
+        tabs.layout(1200.);
+        assert_eq!(tabs.tab(0).size.width, px(28.), "{style}");
+    }
+}
+
 #[gpui::test]
 fn fit_tabs_preserve_compact_and_shrink_pinned_widths(cx: &mut TestAppContext) {
     let mut tabs = Tabs::new("pinned", &[LONG, SHORT], cx);

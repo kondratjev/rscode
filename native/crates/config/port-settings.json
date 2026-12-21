@@ -51,5 +51,15 @@
     "description": "RSCode: the look of the Dock icon. It follows the system's light or dark appearance; Finder and Launchpad keep the default icon.",
     "section": { "id": "window", "title": "Window", "order": 8 },
     "restricted": false
+  },
+  "workbench.experimental.modernUI": {
+    "type": "boolean",
+    "default": true,
+    "description": "Ignored in RSCode: the Modern UI is always enabled. Kept so VS Code settings files stay valid.",
+    "experiment": { "mode": "auto" },
+    "section": { "id": "workbench", "title": "Workbench", "order": 7 },
+    "scope": 4,
+    "restricted": false,
+    "tags": ["onExP"]
   }
 }
