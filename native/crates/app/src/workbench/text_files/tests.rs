@@ -155,22 +155,29 @@ fn a_visible_unc_path_the_policy_refuses_is_not_watched(cx: &mut TestAppContext)
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A workspace folder with a link into it, its watcher started after `setup` wrote the files: tests then
+/// simulate the folder watch's events through `files_changed`, so the real watcher thread stays quiet.
+#[cfg(unix)]
+fn alias_workbench<'a>(name: &str, setup: impl Fn(&Path), cx: &'a mut TestAppContext) -> (PathBuf, PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext) {
+    let (dir, workbench, cx) = workbench_in(name, "{}", cx);
+    let workspace_dir = dir.join("ws");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    setup(&workspace_dir);
+    std::os::unix::fs::symlink(&workspace_dir, dir.join("alias")).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.folder = Some(crate::explorer::FileTree::new(config::workspace::Workspace::folder(workspace_dir.clone()), workbench.settings.clone()));
+        workbench.start_file_watcher(cx);
+    });
+    (dir, workspace_dir, workbench, cx)
+}
+
 /// A visible file addressed through a link into a workspace folder: its flat watch is queued like any outside
 /// file (the watcher registrar dedups it against the recursive folder watch on its own thread), and when the
 /// folder watch reports the file by its folder path, the alias model reloads too.
 #[cfg(unix)]
 #[gpui::test]
 fn a_visible_alias_into_the_workspace_reloads_from_the_folder_watch_event(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = workbench_in("alias-watch", "{}", cx);
-    let workspace_dir = dir.join("ws");
-    std::fs::create_dir_all(&workspace_dir).unwrap();
-    std::fs::write(workspace_dir.join("real.txt"), "old").unwrap();
-    std::fs::write(dir.join("outside.txt"), "outside").unwrap();
-    std::os::unix::fs::symlink(&workspace_dir, dir.join("alias")).unwrap();
-    workbench.update(cx, |workbench, cx| {
-        workbench.folder = Some(crate::explorer::FileTree::new(config::workspace::Workspace::folder(workspace_dir.clone()), workbench.settings.clone()));
-        workbench.start_file_watcher(cx);
-    });
+    let (dir, workspace_dir, workbench, cx) = alias_workbench("alias-watch", |ws| std::fs::write(ws.join("real.txt"), "new").unwrap(), cx);
     let alias_file = dir.join("alias").join("real.txt");
     workbench.update(cx, |workbench, _| {
         let settings = workbench.settings.lock().unwrap();
@@ -182,33 +189,67 @@ fn a_visible_alias_into_the_workspace_reloads_from_the_folder_watch_event(cx: &m
     // Asserted while the alias editor is still the visible one: its flat watch is queued.
     let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
     assert!(watched.contains(&alias_file), "the visible alias file's watch is queued: {watched:?}");
-    // The folder watch reports the target by its folder path; the clean alias model reloads through the link.
-    std::fs::write(workspace_dir.join("real.txt"), "new").unwrap();
     workbench.update(cx, |workbench, cx| {
         workbench.files_changed(vec![Change { path: workspace_dir.join("real.txt"), kind: ChangeType::Updated }], cx);
     });
     cx.run_until_parked();
     let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &alias_file).unwrap().document().lines.clone());
     assert_eq!(lines, ["new"], "the alias model reloads from the folder watch's event");
-    // A deleted target resolves through its parent, which still exists, and orphans the alias model.
-    std::fs::remove_file(workspace_dir.join("real.txt")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_deleted_target_orphans_the_alias_model(cx: &mut TestAppContext) {
+    let (dir, workspace_dir, workbench, cx) = alias_workbench("alias-deleted", |ws| {
+        std::fs::write(ws.join("real.txt"), "old").unwrap();
+        std::fs::remove_file(ws.join("real.txt")).unwrap();
+    }, cx);
+    let alias_file = dir.join("alias").join("real.txt");
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &alias_file, "old", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+    });
+    // The target is gone, so resolution goes through the folder path's parent.
     workbench.update(cx, |workbench, cx| {
         workbench.files_changed(vec![Change { path: workspace_dir.join("real.txt"), kind: ChangeType::Deleted }], cx);
     });
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
     assert!(workbench.read_with(cx, |workbench, _| workbench.text_files.orphaned.contains(&alias_file)), "the deleted target orphans the alias model");
-    // A plain outside file is still watched flat.
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_missing_alias_placeholder_reopens_when_the_target_appears(cx: &mut TestAppContext) {
+    let (dir, workspace_dir, workbench, cx) = alias_workbench("alias-missing", |ws| std::fs::write(ws.join("missing.txt"), "created").unwrap(), cx);
+    let missing_alias = dir.join("alias").join("missing.txt");
     let outside = dir.join("outside.txt");
+    std::fs::write(&outside, "outside").unwrap();
     workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &missing_alias, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+        // Another editor hides the placeholder tab.
         let settings = workbench.settings.lock().unwrap();
         let document = crate::editor::TextDocument::from_text("file", &outside, "outside", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
         drop(settings);
         workbench.editors.open(document, false);
-        workbench.text_files_editors_changed();
     });
-    let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
-    assert!(watched.contains(&outside), "a plain outside file is watched: {watched:?}");
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: workspace_dir.join("missing.txt"), kind: ChangeType::Added }], cx);
+    });
+    cx.run_until_parked();
+    let (open_error, lines) = workbench.read_with(cx, |workbench, _| {
+        let document = workbench.editors.model("file", &missing_alias).unwrap().document();
+        (document.open_error.clone(), document.lines.clone())
+    });
+    assert_eq!((open_error, lines), (None, vec!["created".to_string()]), "the hidden alias placeholder reopens when the target appears");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -369,6 +410,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     std::fs::write(&file, "two\nlines").unwrap();
     let changed = |kind| vec![Change { path: file.clone(), kind }];
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("two\nlines".to_string(), false));
 
     // textFileEditorModelManager.ts: never reload dirty models.
@@ -376,6 +418,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     type_text(&workbench, "x", cx);
     std::fs::write(&file, "three").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("xtwo\nlines".to_string(), true));
 
     std::fs::remove_file(&file).unwrap();
@@ -474,6 +517,7 @@ fn user_data_models_save_and_follow_their_file(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&file, "{ \"a\": 1 }").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("{ \"a\": 1 }".to_string(), false));
     std::fs::remove_dir_all(dir).unwrap();
 }

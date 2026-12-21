@@ -1121,6 +1121,10 @@ impl Workbench {
                         drop(workbench.update(cx, |workbench, cx| {
                             for path in resolved {
                                 let Some(model) = workbench.editors.model(scheme, &path) else { continue };
+                                if model.document().open_error == Some(OpenError::NotFound) && !deleted {
+                                    workbench.reopen_file_editor(scheme, &path, false, false, cx);
+                                    continue;
+                                }
                                 if model.document().open_error.is_some() || model.is_dirty() {
                                     continue;
                                 }
@@ -1136,7 +1140,7 @@ impl Workbench {
                                     }
                                 } else {
                                     workbench.text_files.orphaned.remove(&path);
-                                    workbench.reload_model(scheme, &path, cx);
+                                    workbench.reload_model(scheme, path.clone(), cx);
                                     cx.notify();
                                 }
                             }
@@ -1162,7 +1166,7 @@ impl Workbench {
                         cx.notify();
                     }
                     if !dirty {
-                        self.reload_model(scheme, &path, cx);
+                        self.reload_model(scheme, path.clone(), cx);
                     }
                     if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &path).is_some() {
                         let _ = self.read_conflict_resolution_model(scheme, &path, cx);
@@ -1199,19 +1203,36 @@ impl Workbench {
         cx.notify();
     }
 
-    /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again
-    /// (`FILE_NOT_MODIFIED_SINCE`), else its text replaces the model's as `updateModel` does and the model is clean.
-    fn reload_model(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
-        let Some(disk) = stat(path) else { return };
-        let key = (scheme.to_string(), path.to_path_buf());
-        if self.text_files.stats.get(&key) == Some(&disk) {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let encoding = self.editors.model(scheme, path).expect("the caller found the model").document().encoding.clone();
-        self.update_model(scheme, path, &encoding::decode(&bytes, &encoding), true, cx);
-        self.text_files.stats.insert(key, disk);
-        cx.notify();
+    /// `resolveFromFile` after a change on disk, off the foreground thread: the stat, read and decode run on the
+    /// background executor (a stalled mount must not freeze the window update), and the decoded text replaces the
+    /// model's as `updateModel` does, if the model is still there, clean, and its stat moved since it last saw
+    /// (`FILE_NOT_MODIFIED_SINCE`).
+    fn reload_model(&mut self, scheme: &str, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(model) = self.editors.model(scheme, &path) else { return };
+        let encoding = model.document().encoding.clone();
+        let scheme = scheme.to_string();
+        let applied_path = path.clone();
+        cx.spawn(async move |workbench, cx| {
+            let read = cx.background_executor().spawn(async move {
+                let disk = stat(&path)?;
+                let bytes = std::fs::read(&path).ok()?;
+                Some((disk, encoding::decode(&bytes, &encoding)))
+            }).await;
+            let Some((disk, text)) = read else { return };
+            drop(workbench.update(cx, |workbench, cx| {
+                let Some(model) = workbench.editors.model(&scheme, &applied_path) else { return };
+                if model.is_dirty() || model.document().open_error.is_some() {
+                    return;
+                }
+                let key = (scheme.clone(), applied_path.clone());
+                if workbench.text_files.stats.get(&key) == Some(&disk) {
+                    return;
+                }
+                workbench.update_model(&scheme, &applied_path, &text, true, cx);
+                workbench.text_files.stats.insert(key, disk);
+                cx.notify();
+            }));
+        }).detach();
     }
 
     /// `FileService.onDidFilesChange` for a non-disk scheme (for example `git:`): reloads a clean open model
