@@ -1046,14 +1046,10 @@ impl Workbench {
         if self.text_files.watcher.is_none() {
             return;
         }
-        let folders: Vec<PathBuf> = self.workspace().map(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path().map(|path| path.to_path_buf())).collect()).unwrap_or_default();
-        let real_folders: Vec<PathBuf> = folders.iter().filter_map(|folder| std::fs::canonicalize(folder).ok()).collect();
-        // A visible path outside the folders lexically can still resolve into one through a link; the recursive
-        // folder watch already covers its target, and a second flat watch on the alias would take its events.
-        let inside = |path: &Path| {
-            folders.iter().any(|folder| path.starts_with(folder))
-                || (std::fs::canonicalize(path).is_ok_and(|real| real_folders.iter().any(|folder| real.starts_with(folder))))
-        };
+        // Lexical containment only: no filesystem access on this path, which editor changes reach synchronously.
+        // Whether a flat watch is already covered by a recursive folder watch (an alias into a folder) is the
+        // watcher registrar's call on its queue thread, not this one's.
+        let inside = |path: &Path| self.workspace().is_some_and(|workspace| workspace.folders.iter().filter_map(|folder| folder.local_path()).any(|folder| path.starts_with(folder)));
         // A path the UNC policy refuses (a failed editor's placeholder can carry one) never reaches the watcher,
         // whose queue would canonicalize it before any authorization check.
         let visible: HashSet<PathBuf> = self.visible_disk_resources().into_iter().filter(|path| files::unc::is_unc_access_allowed(path) && !inside(path)).collect();
@@ -1096,39 +1092,58 @@ impl Workbench {
         // FileUserDataProvider.handleFileChanges: a disk change reaches the `vscode-userdata` model of the path too.
         let resources = changes.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
         for (scheme, change) in resources {
-            let Some(model) = self.editors.model(scheme, &change.path) else { continue };
-            // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.
-            let open_error = model.document().open_error.clone();
-            if let Some(error) = open_error {
-                if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
-                    self.reopen_file_editor(scheme, &change.path, false, false, cx);
+            // The delivering watch may name the file by a folder path while an open model addresses it through a
+            // link into that folder (the registrar covered the alias's flat watch): the event reaches those models
+            // too. Resolving aliases is event-driven work, unlike watch reconciliation on editor changes.
+            let mut targets = vec![change.path.clone()];
+            if files::unc::is_unc_access_allowed(&change.path)
+                && let Ok(real) = std::fs::canonicalize(&change.path)
+            {
+                for model in self.editors.all_editors() {
+                    let document = model.document();
+                    if document.scheme == scheme
+                        && document.path != change.path
+                        && files::unc::is_unc_access_allowed(&document.path)
+                        && std::fs::canonicalize(&document.path).is_ok_and(|resolved| resolved == real)
+                    {
+                        targets.push(document.path.clone());
+                    }
                 }
-                continue;
             }
-            let dirty = model.is_dirty();
-            match change.kind {
-                ChangeType::Updated | ChangeType::Added => {
-                    if self.text_files.orphaned.remove(&change.path) {
-                        cx.notify();
+            for path in targets {
+                let Some(model) = self.editors.model(scheme, &path) else { continue };
+                // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.
+                let open_error = model.document().open_error.clone();
+                if let Some(error) = open_error {
+                    if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
+                        self.reopen_file_editor(scheme, &path, false, false, cx);
                     }
-                    if !dirty {
-                        self.reload_model(scheme, &change.path, cx);
-                    }
-                    if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &change.path).is_some() {
-                        let _ = self.read_conflict_resolution_model(scheme, &change.path, cx);
-                    }
+                    continue;
                 }
-                ChangeType::Deleted if !self.text_files.orphaned.contains(&change.path) => {
-                    let path = change.path;
-                    cx.spawn(async move |workbench, cx| {
-                        cx.background_executor().timer(Duration::from_millis(100)).await;
-                        if !path.exists() {
-                            let _ = workbench.update(cx, |workbench, cx| workbench.file_deleted(scheme, path, cx));
+                let dirty = model.is_dirty();
+                match change.kind {
+                    ChangeType::Updated | ChangeType::Added => {
+                        if self.text_files.orphaned.remove(&path) {
+                            cx.notify();
                         }
-                    })
-                    .detach();
+                        if !dirty {
+                            self.reload_model(scheme, &path, cx);
+                        }
+                        if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &path).is_some() {
+                            let _ = self.read_conflict_resolution_model(scheme, &path, cx);
+                        }
+                    }
+                    ChangeType::Deleted if !self.text_files.orphaned.contains(&path) => {
+                        cx.spawn(async move |workbench, cx| {
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                            if !path.exists() {
+                                let _ = workbench.update(cx, |workbench, cx| workbench.file_deleted(scheme, path, cx));
+                            }
+                        })
+                        .detach();
+                    }
+                    ChangeType::Deleted => {}
                 }
-                ChangeType::Deleted => {}
             }
         }
     }

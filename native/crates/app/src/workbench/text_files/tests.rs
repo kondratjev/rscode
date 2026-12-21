@@ -155,36 +155,50 @@ fn a_visible_unc_path_the_policy_refuses_is_not_watched(cx: &mut TestAppContext)
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A visible file outside the folders lexically but inside one through a link is already covered by the recursive
-/// folder watch; watching the alias flat would take its events.
+/// A visible file addressed through a link into a workspace folder: its flat watch is queued like any outside
+/// file (the watcher registrar dedups it against the recursive folder watch on its own thread), and when the
+/// folder watch reports the file by its folder path, the alias model reloads too.
 #[cfg(unix)]
 #[gpui::test]
-fn a_visible_alias_into_the_workspace_is_not_watched(cx: &mut TestAppContext) {
+fn a_visible_alias_into_the_workspace_reloads_from_the_folder_watch_event(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("alias-watch", "{}", cx);
     let workspace_dir = dir.join("ws");
     std::fs::create_dir_all(&workspace_dir).unwrap();
-    std::fs::write(workspace_dir.join("real.txt"), "real").unwrap();
+    std::fs::write(workspace_dir.join("real.txt"), "old").unwrap();
     std::fs::write(dir.join("outside.txt"), "outside").unwrap();
     std::os::unix::fs::symlink(&workspace_dir, dir.join("alias")).unwrap();
     workbench.update(cx, |workbench, cx| {
         workbench.folder = Some(crate::explorer::FileTree::new(config::workspace::Workspace::folder(workspace_dir.clone()), workbench.settings.clone()));
         workbench.start_file_watcher(cx);
     });
-    let mut open = |path: &Path| {
-        workbench.update(cx, |workbench, _| {
-            let settings = workbench.settings.lock().unwrap();
-            let document = crate::editor::TextDocument::from_text("file", path, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
-            drop(settings);
-            workbench.editors.open(document, false);
-            workbench.text_files_editors_changed();
-        });
-    };
     let alias_file = dir.join("alias").join("real.txt");
-    open(&alias_file);
-    let outside = dir.join("outside.txt");
-    open(&outside);
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &alias_file, "old", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+        workbench.text_files_editors_changed();
+    });
+    // Asserted while the alias editor is still the visible one: its flat watch is queued.
     let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
-    assert!(!watched.contains(&alias_file), "the alias into the workspace is not watched flat: {watched:?}");
+    assert!(watched.contains(&alias_file), "the visible alias file's watch is queued: {watched:?}");
+    // The folder watch reports the target by its folder path; the clean alias model reloads through the link.
+    std::fs::write(workspace_dir.join("real.txt"), "new").unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: workspace_dir.join("real.txt"), kind: ChangeType::Updated }], cx);
+    });
+    let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &alias_file).unwrap().document().lines.clone());
+    assert_eq!(lines, ["new"], "the alias model reloads from the folder watch's event");
+    // A plain outside file is still watched flat.
+    let outside = dir.join("outside.txt");
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &outside, "outside", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+        workbench.text_files_editors_changed();
+    });
+    let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
     assert!(watched.contains(&outside), "a plain outside file is watched: {watched:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
