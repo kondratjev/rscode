@@ -71,7 +71,7 @@ fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContex
     let (dir, workbench, cx) = workbench_in("visible-resources", "{}", cx);
     let original = dir.join("original.txt");
     let modified = dir.join("modified.txt");
-    let notebook = dir.join("note.ipynb");
+    let notebook = dir.join("note book.ipynb");
     std::fs::write(&original, "one").unwrap();
     std::fs::write(&modified, "two").unwrap();
     std::fs::write(&notebook, "{}").unwrap();
@@ -83,9 +83,13 @@ fn a_visible_diff_and_notebook_watch_their_disk_resources(cx: &mut TestAppContex
     let diff_paths = workbench.read_with(cx, |workbench, _| workbench.visible_disk_resources());
     assert!(diff_paths.contains(&original), "the diff's original side is watched: {diff_paths:?}");
     assert!(diff_paths.contains(&modified), "the diff's modified side is watched: {diff_paths:?}");
+    let notebook_uri = crate::editor::uri_value("file", &notebook);
+    let key = crate::notebook::uri_string(&notebook_uri);
     workbench.update(cx, |workbench, _| {
+        let (model, _) = crate::notebook::NotebookModel::new(notebook_uri, "plaintext", &json!({"cells": [], "metadata": {}}), json!({}));
+        workbench.host.notebooks.models.push(model);
         let settings = workbench.settings.lock().unwrap();
-        let document = crate::editor::TextDocument::from_text(crate::notebook::NOTEBOOK_EDITOR_SCHEME, &notebook, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        let document = crate::editor::TextDocument::from_text(crate::notebook::NOTEBOOK_EDITOR_SCHEME, Path::new(&key), "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
         drop(settings);
         workbench.editors.open(document, false);
     });

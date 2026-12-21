@@ -987,9 +987,15 @@ impl Workbench {
                 }
                 return;
             }
-            // A notebook tab's own document is the notebook file; `editor_model` returns its focused cell.
+            // A notebook tab's path is its notebook URI string; resolve the model's URI to the disk path.
             if tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
-                add(tab.document().path.clone(), paths);
+                let key = tab.document().path.to_string_lossy().into_owned();
+                if let Some(model) = self.host.notebooks.model(&key)
+                    && let Ok((scheme, path)) = super::host_requests::uri_parts(&model.uri)
+                    && on_disk(scheme)
+                {
+                    add(path, paths);
+                }
                 return;
             }
             let document = self.editors.editor_model(tab).document();
