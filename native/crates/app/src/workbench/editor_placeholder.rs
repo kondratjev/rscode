@@ -117,25 +117,56 @@ impl Workbench {
 
     /// `group.openEditor(input)` again: the editor of `path` in whichever group holds it resolves its model
     /// anew, without activating it — a placeholder recovering from a disk event must not switch the user's
-    /// tab or group (or reconcile the visible watches against the wrong active tab).
+    /// tab or group (or reconcile the visible watches against the wrong active tab). The file is read once,
+    /// on the background executor, for every matching tab; the recovery applies on the foreground only while
+    /// this reopen is still the model's latest generation and each tab is still the one that was found.
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
         // Every group holding the path recovers, not only the first: the same missing file can be a
         // placeholder tab in several groups at once.
-        let mut found: Vec<(Option<u32>, usize)> = self.editors.editors.iter().enumerate().filter_map(|(index, editor)| editor.document().is_on_disk(scheme, path).then_some((None, index))).collect();
-        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().enumerate().filter_map(move |(index, editor)| editor.document().is_on_disk(scheme, path).then_some((Some(state.id), index)))));
+        let mut found: Vec<(Option<u32>, usize, u32)> = self.editors.editors.iter().enumerate().filter_map(|(index, editor)| editor.document().is_on_disk(scheme, path).then_some((None, index, editor.model_id))).collect();
+        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().enumerate().filter_map(move |(index, editor)| editor.document().is_on_disk(scheme, path).then_some((Some(state.id), index, editor.model_id)))));
         if found.is_empty() {
             return;
         }
         // The model identity changes under any background reload still in flight for this path.
-        self.bump_reload_generation(scheme, path);
-        for (group, index) in found {
-            let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
-            match group {
-                None => self.editors.reload_inactive(index, document),
-                Some(group) => self.editors.reload_inactive_in_group(group, index, document),
-            }
-        }
-        self.editors_changed(cx);
-        cx.notify();
+        let generation = self.bump_reload_generation(scheme, path);
+        let limit_mb = super::text_files::file_read_limit(&self.settings.lock().unwrap(), path);
+        let scheme = scheme.to_string();
+        let path = path.to_path_buf();
+        let applied_path = path.clone();
+        cx.spawn(async move |workbench, cx| {
+            let read = cx.background_executor().spawn(async move { super::text_files::read_editor_file(&path, unlimited, as_text, limit_mb) }).await;
+            drop(workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.reload_generations.get(&(scheme.clone(), applied_path.clone())) != Some(&generation) {
+                    return;
+                }
+                // Build every replacement document while holding the settings lock, then let it go: the
+                // reloads below lock the same settings again (`restore_view_state`), and the mutex is not
+                // reentrant.
+                let documents: Vec<(Option<u32>, usize, crate::editor::TextDocument)> = {
+                    let settings = workbench.settings.clone();
+                    let settings = settings.lock().unwrap();
+                    found.into_iter().filter_map(|(group, index, model_id)| {
+                        let still = match group {
+                            None => workbench.editors.editors.get(index).is_some_and(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)),
+                            Some(id) => workbench.editors.other_groups.iter().find(|state| state.id == id).and_then(|state| state.editors.get(index)).is_some_and(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)),
+                        };
+                        still.then(|| (group, index, workbench.document_from_read(&scheme, &applied_path, as_text, &settings, read.clone())))
+                    }).collect()
+                };
+                let mut recovered = false;
+                for (group, index, document) in documents {
+                    match group {
+                        None => workbench.editors.reload_inactive(index, document),
+                        Some(id) => workbench.editors.reload_inactive_in_group(id, index, document),
+                    }
+                    recovered = true;
+                }
+                if recovered {
+                    workbench.editors_changed(cx);
+                    cx.notify();
+                }
+            }));
+        }).detach();
     }
 }

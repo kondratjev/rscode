@@ -105,7 +105,7 @@ pub(super) struct TextFiles {
     provider_reload_generations: HashMap<(String, PathBuf), u64>,
     /// Latest background reload generation per model: a reload applies only while its generation is still the
     /// latest, so overlapping reloads cannot land out of order over a newer text.
-    reload_generations: HashMap<(String, PathBuf), u64>,
+    pub(super) reload_generations: HashMap<(String, PathBuf), u64>,
     next_reload_generation: u64,
     next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
@@ -243,34 +243,31 @@ impl Workbench {
     pub(super) fn read_file_editor_document(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool) -> TextDocument {
         let settings = self.settings.clone();
         let settings = settings.lock().unwrap();
-        let empty = |error| TextDocument { open_error: Some(error), ..TextDocument::from_text(scheme, path, "", "utf8".into(), None, &self.languages, &settings) };
-        let overrides = Overrides { resource: Some(path), ..Overrides::default() };
-        let limit_mb = settings.get_value(Some("workbench.editorLargeFileConfirmation"), &overrides).and_then(|value| value.as_f64()).unwrap_or(1024.);
-        if files::unc::check_unc_access(path).is_err() {
-            return empty(OpenError::Failed);
-        }
-        if let Ok(metadata) = std::fs::metadata(path)
-            && !unlimited
-            && metadata.len() as f64 > limit_mb * 1024. * 1024.
-        {
-            return empty(OpenError::TooLarge(metadata.len()));
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(OpenError::NotFound),
-            Err(_) => return empty(OpenError::Failed),
-        };
-        if !as_text && encoding::detect(&bytes).seems_binary {
-            return empty(OpenError::Binary(bytes.len() as u64));
-        }
-        if let Some(stat) = stat(path) {
-            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
-        }
-        let document = TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &settings);
-        match as_text {
-            // binaryFileEditor.ts `setPreferredLanguageId(BINARY_TEXT_FILE_MODE)`.
-            true => TextDocument::from_text(scheme, path, &encoding::decode(&bytes, &document.encoding), document.encoding, Some(BINARY_TEXT_FILE_MODE), &self.languages, &settings),
-            false => document,
+        let limit_mb = file_read_limit(&settings, path);
+        self.document_from_read(scheme, path, as_text, &settings, read_editor_file(path, unlimited, as_text, limit_mb))
+    }
+
+    /// The document for a file already read: builds it from the bytes (no filesystem access) and records the
+    /// stat it was read with, as `read_file_editor_document` did inline.
+    pub(super) fn document_from_read(&mut self, scheme: &str, path: &Path, as_text: bool, settings: &config::service::Settings, read: FileRead) -> TextDocument {
+        let empty = |error| TextDocument { open_error: Some(error), ..TextDocument::from_text(scheme, path, "", "utf8".into(), None, &self.languages, settings) };
+        match read {
+            FileRead::Denied => empty(OpenError::Failed),
+            FileRead::TooLarge(size) => empty(OpenError::TooLarge(size)),
+            FileRead::NotFound => empty(OpenError::NotFound),
+            FileRead::Failed => empty(OpenError::Failed),
+            FileRead::Binary(size) => empty(OpenError::Binary(size)),
+            FileRead::Bytes(bytes, stat) => {
+                if let Some(stat) = stat {
+                    self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
+                }
+                let document = TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, settings);
+                match as_text {
+                    // binaryFileEditor.ts `setPreferredLanguageId(BINARY_TEXT_FILE_MODE)`.
+                    true => TextDocument::from_text(scheme, path, &encoding::decode(&bytes, &document.encoding), document.encoding, Some(BINARY_TEXT_FILE_MODE), &self.languages, settings),
+                    false => document,
+                }
+            }
         }
     }
 
@@ -1364,6 +1361,46 @@ fn write_elevated(path: &Path, bytes: &[u8], unlock: bool) -> Result<(), SaveErr
         true => Ok(()),
         false => Err(SaveError::Other(String::from_utf8_lossy(&output.stderr).trim().to_string())),
     }
+}
+
+/// `editorLargeFileConfirmation` for `path`, in MB.
+pub(super) fn file_read_limit(settings: &config::service::Settings, path: &Path) -> f64 {
+    let overrides = Overrides { resource: Some(path), ..Overrides::default() };
+    settings.get_value(Some("workbench.editorLargeFileConfirmation"), &overrides).and_then(|value| value.as_f64()).unwrap_or(1024.)
+}
+
+/// The filesystem half of reading a file editor's model: the UNC check, the size limit, the read, the binary
+/// sniff and the stat paired with the bytes. Runs on the background executor; building the document from the
+/// bytes is foreground work with no filesystem access.
+#[derive(Clone)]
+pub(super) enum FileRead {
+    Denied,
+    TooLarge(u64),
+    NotFound,
+    Failed,
+    Binary(u64),
+    Bytes(Vec<u8>, Option<Stat>),
+}
+
+pub(super) fn read_editor_file(path: &Path, unlimited: bool, as_text: bool, limit_mb: f64) -> FileRead {
+    if files::unc::check_unc_access(path).is_err() {
+        return FileRead::Denied;
+    }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && !unlimited
+        && metadata.len() as f64 > limit_mb * 1024. * 1024.
+    {
+        return FileRead::TooLarge(metadata.len());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileRead::NotFound,
+        Err(_) => return FileRead::Failed,
+    };
+    if !as_text && encoding::detect(&bytes).seems_binary {
+        return FileRead::Binary(bytes.len() as u64);
+    }
+    FileRead::Bytes(bytes, stat(path))
 }
 
 fn stat(path: &Path) -> Option<Stat> {
