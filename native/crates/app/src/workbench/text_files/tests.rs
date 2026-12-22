@@ -164,10 +164,11 @@ fn alias_workbench<'a>(name: &str, setup: impl Fn(&Path), cx: &'a mut TestAppCon
     std::fs::create_dir_all(&workspace_dir).unwrap();
     setup(&workspace_dir);
     std::os::unix::fs::symlink(&workspace_dir, dir.join("alias")).unwrap();
-    // The folder is set after the watcher starts, so no recursive watch queues its initial walk events into
-    // the test scheduler from the watcher thread; the tests simulate events through `files_changed` instead.
-    workbench.update(cx, |workbench, cx| {
-        workbench.start_file_watcher(cx);
+    // A watcher with a silent callback, not `start_file_watcher`: its receiver loop would wake the test
+    // scheduler from the watcher thread whenever a registration reports an event. The tests simulate events
+    // through `files_changed` instead.
+    workbench.update(cx, |workbench, _| {
+        workbench.text_files.watcher = files::watcher::Watcher::new(|_| {}).ok();
         workbench.folder = Some(crate::explorer::FileTree::new(config::workspace::Workspace::folder(workspace_dir.clone()), workbench.settings.clone()));
     });
     (dir, workspace_dir, workbench, cx)
@@ -397,6 +398,8 @@ fn a_placeholder_open_in_two_groups_recovers_in_both(cx: &mut TestAppContext) {
     // re-marked by `record_active_tab` during `editors_changed`, which only moves it newer.
     assert_eq!(recovered[1].2, order_before[1], "the hidden placeholder keeps its activation order");
     assert!(recovered[0].2 >= order_before[0], "the active placeholder is not made older: {recovered:?}");
+    let models: Vec<_> = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|editor| editor.document().path == target).map(|editor| editor.model.clone()).collect());
+    assert!(models.len() == 2 && std::rc::Rc::ptr_eq(&models[0], &models[1]), "both recovered tabs share one text model");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -437,6 +440,49 @@ fn a_placeholder_behind_a_side_group_recovers_after_the_primary_is_replaced(cx: 
     assert_eq!(recovered.len(), 2, "both placeholders are still there");
     assert!(recovered.iter().all(|(error, lines)| error.is_none() && lines == &["created".to_string()]), "both placeholders reopened, in their own groups: {recovered:?}");
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), first_group, "the active group did not switch");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Switching groups while the recovery read is pending does not lose the recovery: the placeholder is found
+/// by identity in its (now other) group, and the user's new active group is unchanged.
+#[gpui::test]
+fn a_placeholder_recovers_after_switching_groups_during_the_read(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("group-switch-placeholder", "{}", cx);
+    let target = dir.join("target.txt");
+    let outside = dir.join("outside.txt");
+    std::fs::write(&target, "created").unwrap();
+    std::fs::write(&outside, "outside").unwrap();
+    let first_group = workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &target, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+        workbench.editors.id
+    });
+    let second_group = workbench.update(cx, |workbench, _| {
+        let group = workbench.editors.add_group(false);
+        workbench.editors.activate_group(group);
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &outside, "outside", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+        group
+    });
+    workbench.update(cx, |workbench, _| workbench.editors.activate_group(first_group));
+    // The create event starts the background read; the user switches groups before it completes.
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
+    });
+    workbench.update(cx, |workbench, _| workbench.editors.activate_group(second_group));
+    cx.run_until_parked();
+    let (open_error, lines) = workbench.read_with(cx, |workbench, _| {
+        let document = workbench.editors.model("file", &target).unwrap().document();
+        (document.open_error.clone(), document.lines.clone())
+    });
+    assert_eq!((open_error, lines), (None, vec!["created".to_string()]), "the placeholder recovered in its group");
+    let (active_group, active_path) = workbench.read_with(cx, |workbench, _| (workbench.editors.id, workbench.editors.active_tab().unwrap().document().path.clone()));
+    assert_eq!((active_group, active_path), (second_group, outside), "the user's group and tab did not switch");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

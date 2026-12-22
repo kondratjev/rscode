@@ -382,7 +382,9 @@ fn a_history_item_source_lists_its_changes_and_the_file_list_toggles(cx: &mut Te
 #[gpui::test]
 fn an_scm_group_editor_follows_the_group_and_keeps_each_file_state(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("multi-diff-scm-group", cx);
-    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    // A silent watcher: the assertions read `watched_files`, and a real receiver loop would wake the test
+    // scheduler from the watcher thread nondeterministically.
+    workbench.update(cx, |workbench, _| workbench.text_files.watcher = files::watcher::Watcher::new(|_| {}).ok());
     std::fs::write(dir.join("c.txt"), "c").unwrap();
     let root = dir.to_string_lossy().to_string();
     let raw = |handle: u64, name: &str| {
