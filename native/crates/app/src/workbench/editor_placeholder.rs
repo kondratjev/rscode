@@ -121,8 +121,8 @@ impl Workbench {
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
         // Every group holding the path recovers, not only the first: the same missing file can be a
         // placeholder tab in several groups at once.
-        let mut found: Vec<(Option<usize>, usize)> = self.editors.editors.iter().enumerate().filter_map(|(index, editor)| editor.document().is_on_disk(scheme, path).then_some((None, index))).collect();
-        found.extend(self.editors.other_groups.iter().enumerate().flat_map(|(group, state)| state.editors.iter().enumerate().filter_map(move |(index, editor)| editor.document().is_on_disk(scheme, path).then_some((Some(group), index)))));
+        let mut found: Vec<(Option<u32>, usize)> = self.editors.editors.iter().enumerate().filter_map(|(index, editor)| editor.document().is_on_disk(scheme, path).then_some((None, index))).collect();
+        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().enumerate().filter_map(move |(index, editor)| editor.document().is_on_disk(scheme, path).then_some((Some(state.id), index)))));
         if found.is_empty() {
             return;
         }

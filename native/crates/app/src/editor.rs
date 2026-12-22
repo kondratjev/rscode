@@ -1487,9 +1487,12 @@ impl EditorGroup {
         self.shown_model_changed(previous);
     }
 
-    /// `reload_inactive` for a tab of the group at `group` in `other_groups`: that group's recency order is
-    /// preserved the same way, and neither group switches.
-    pub fn reload_inactive_in_group(&mut self, group: usize, index: usize, document: TextDocument) {
+    /// `reload_inactive` for a tab of the group with `id`: the group is looked up when the reload runs, not
+    /// by a position captured earlier — replacing another group’s side-by-side primary removes its secondary
+    /// group from `other_groups` and shifts every later position. That group's recency order is preserved the
+    /// same way, and neither group switches.
+    pub fn reload_inactive_in_group(&mut self, id: u32, index: usize, document: TextDocument) {
+        let Some(group) = self.other_groups.iter().position(|state| state.id == id) else { return };
         self.next_model_id += 1;
         let mut editor = OpenEditor::new(document, self.other_groups[group].editors[index].preview, self.next_model_id, self.undo_redo.clone());
         editor.sticky = self.other_groups[group].editors[index].sticky;

@@ -400,6 +400,46 @@ fn a_placeholder_open_in_two_groups_recovers_in_both(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Recovery reaches every group even when replacing the active group's side-by-side primary removes its
+/// secondary group from `other_groups` first, shifting the positions of the groups behind it.
+#[gpui::test]
+fn a_placeholder_behind_a_side_group_recovers_after_the_primary_is_replaced(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("side-shift-placeholder", "{}", cx);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "created").unwrap();
+    let placeholder = |workbench: &mut Workbench| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &target, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+    };
+    // Active group: the placeholder, as a side-by-side primary with an (empty) secondary group.
+    let first_group = workbench.update(cx, |workbench, _| {
+        placeholder(workbench);
+        let primary = workbench.editors.active_tab().unwrap().model_id;
+        let first = workbench.editors.id;
+        workbench.editors.add_side_group(primary);
+        first
+    });
+    // A second group after the secondary, holding the same placeholder; then back to the first group.
+    workbench.update(cx, |workbench, _| {
+        let group = workbench.editors.add_group(false);
+        workbench.editors.activate_group(group);
+        placeholder(workbench);
+        workbench.editors.activate_group(first_group);
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
+    });
+    cx.run_until_parked();
+    let recovered: Vec<(Option<crate::editor::OpenError>, Vec<String>)> = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|editor| editor.document().path == target).map(|editor| (editor.document().open_error.clone(), editor.document().lines.clone())).collect());
+    assert_eq!(recovered.len(), 2, "both placeholders are still there");
+    assert!(recovered.iter().all(|(error, lines)| error.is_none() && lines == &["created".to_string()]), "both placeholders reopened, in their own groups: {recovered:?}");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), first_group, "the active group did not switch");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn new_untitled_files_are_named_by_their_first_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("untitled", "{}", cx);
