@@ -121,12 +121,12 @@ impl Workbench {
     /// on the background executor, for every matching tab; the recovery applies on the foreground only while
     /// this reopen is still the model's latest generation and each tab is still the one that was found.
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
-        // Every group holding the path recovers, not only the first: capture each tab's group id and model
-        // id, because the read is pending while the user may switch groups or close preceding tabs — the
-        // tab is found again by identity when the read completes, never by the captured position.
-        let active_group = self.editors.id;
-        let mut found: Vec<(u32, u32)> = self.editors.editors.iter().filter_map(|editor| editor.document().is_on_disk(scheme, path).then_some((active_group, editor.model_id))).collect();
-        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| editor.document().is_on_disk(scheme, path).then_some((state.id, editor.model_id)))));
+        // Every group holding the path recovers, not only the first: capture each tab's model id, because
+        // the read is pending while the user may switch groups, move the tab to another group, or close
+        // preceding tabs — the tab is found again by identity when the read completes, in whichever group
+        // holds it then, never by a captured position or group.
+        let mut found: Vec<u32> = self.editors.editors.iter().filter_map(|editor| editor.document().is_on_disk(scheme, path).then_some(editor.model_id)).collect();
+        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| editor.document().is_on_disk(scheme, path).then_some(editor.model_id))));
         if found.is_empty() {
             return;
         }
@@ -148,12 +148,9 @@ impl Workbench {
                 // settings lock that ends before each reload, whose view-state restore locks settings again.
                 let mut shared: Option<crate::editor::SharedModel> = None;
                 let mut recovered = false;
-                for (group_id, model_id) in found {
-                    let located = if group_id == workbench.editors.id {
-                        workbench.editors.editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (group_id, index))
-                    } else {
-                        workbench.editors.other_groups.iter().position(|state| state.id == group_id).and_then(|group| workbench.editors.other_groups[group].editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (group_id, index)))
-                    };
+                for model_id in found {
+                    let located = workbench.editors.editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (workbench.editors.id, index))
+                        .or_else(|| workbench.editors.other_groups.iter().find_map(|state| state.editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (state.id, index))));
                     let Some((group_id, index)) = located else { continue };
                     if shared.is_none() {
                         shared = workbench.editors.all_tabs().find(|editor| editor.model_id != model_id && editor.document().is(&scheme, &applied_path) && editor.document().open_error.is_none()).map(|editor| editor.model.clone());
