@@ -115,13 +115,23 @@ impl Workbench {
         }
     }
 
-    /// `group.openEditor(input)` again: the active group's editor of `path` resolves its model anew.
+    /// `group.openEditor(input)` again: the editor of `path` in whichever group holds it resolves its model
+    /// anew, without activating it — a placeholder recovering from a disk event must not switch the user's
+    /// tab or group (or reconcile the visible watches against the wrong active tab).
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
-        let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) else { return };
+        let found = if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) {
+            Some((None, index))
+        } else {
+            self.editors.other_groups.iter().enumerate().find_map(|(group, state)| state.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)).map(|index| (Some(group), index)))
+        };
+        let Some((group, index)) = found else { return };
         let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
         // The model identity changes under any background reload still in flight for this path.
         self.bump_reload_generation(scheme, path);
-        self.editors.reload(index, document);
+        match group {
+            None => self.editors.reload_inactive(index, document),
+            Some(group) => self.editors.reload_inactive_in_group(group, index, document),
+        }
         self.editors_changed(cx);
         cx.notify();
     }

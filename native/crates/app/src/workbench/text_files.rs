@@ -1133,7 +1133,7 @@ impl Workbench {
                             for path in resolved {
                                 let Some(model) = workbench.editors.model(scheme, &path) else { continue };
                                 if model.document().open_error == Some(OpenError::NotFound) && !deleted {
-                                    workbench.reopen_preserving_selection(scheme, &path, cx);
+                                    workbench.reopen_file_editor(scheme, &path, false, false, cx);
                                     continue;
                                 }
                                 if model.document().open_error.is_some() || model.is_dirty() {
@@ -1166,7 +1166,7 @@ impl Workbench {
             let open_error = model.document().open_error.clone();
             if let Some(error) = open_error {
                 if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
-                    self.reopen_preserving_selection(scheme, &path, cx);
+                    self.reopen_file_editor(scheme, &path, false, false, cx);
                 }
                 continue;
             }
@@ -1219,20 +1219,6 @@ impl Workbench {
         let generation = self.text_files.next_reload_generation;
         self.text_files.reload_generations.insert((scheme.to_string(), path.to_path_buf()), generation);
         generation
-    }
-
-    /// Automatic recovery from a disk event must not switch the user's tab: `reopen_file_editor` activates the
-    /// recovered editor (a placeholder resolving), so the previous selection is restored after it.
-    fn reopen_preserving_selection(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
-        let active = self.editors.active().map(|editor| editor.model_id);
-        self.bump_reload_generation(scheme, path);
-        self.reopen_file_editor(scheme, path, false, false, cx);
-        if let Some(active) = active
-            && self.editors.active().map(|editor| editor.model_id) != Some(active)
-            && let Some(index) = self.editors.editors.iter().position(|editor| editor.model_id == active)
-        {
-            self.editors.activate(index);
-        }
     }
 
     /// `resolveFromFile` after a change on disk, off the foreground thread: the background executor stats the
