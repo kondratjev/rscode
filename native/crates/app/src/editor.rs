@@ -1477,6 +1477,7 @@ impl EditorGroup {
         self.next_model_id += 1;
         let mut editor = OpenEditor::new(document, self.editors[index].preview, self.next_model_id, self.undo_redo.clone());
         editor.sticky = self.editors[index].sticky;
+        editor.last_active = self.editors[index].last_active;
         self.restore_view_state(&mut editor);
         let new_id = editor.model_id;
         let replaced = std::mem::replace(&mut self.editors[index], editor);
@@ -1492,6 +1493,7 @@ impl EditorGroup {
         self.next_model_id += 1;
         let mut editor = OpenEditor::new(document, self.other_groups[group].editors[index].preview, self.next_model_id, self.undo_redo.clone());
         editor.sticky = self.other_groups[group].editors[index].sticky;
+        editor.last_active = self.other_groups[group].editors[index].last_active;
         self.restore_view_state(&mut editor);
         let new_id = editor.model_id;
         let replaced = std::mem::replace(&mut self.other_groups[group].editors[index], editor);

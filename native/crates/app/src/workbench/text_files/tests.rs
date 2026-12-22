@@ -243,6 +243,7 @@ fn a_missing_alias_placeholder_reopens_when_the_target_appears(cx: &mut TestAppC
         drop(settings);
         workbench.editors.open(document, false);
     });
+    let placeholder_active = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &missing_alias).unwrap().last_active);
     workbench.update(cx, |workbench, cx| {
         workbench.files_changed(vec![Change { path: workspace_dir.join("missing.txt"), kind: ChangeType::Added }], cx);
     });
@@ -252,6 +253,8 @@ fn a_missing_alias_placeholder_reopens_when_the_target_appears(cx: &mut TestAppC
         (document.open_error.clone(), document.lines.clone())
     });
     assert_eq!((open_error, lines), (None, vec!["created".to_string()]), "the hidden alias placeholder reopens when the target appears");
+    let recovered_active = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &missing_alias).unwrap().last_active);
+    assert_eq!(recovered_active, placeholder_active, "recovery preserves the tab's activation order for the editor limit");
     let active_path = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
     assert_eq!(active_path, outside, "automatic recovery does not switch the user's tab");
     let watched = workbench.read_with(cx, |workbench, _| workbench.text_files.watched_files.keys().cloned().collect::<Vec<_>>());
@@ -359,6 +362,41 @@ fn a_hidden_placeholder_recovery_keeps_the_active_diff_tab(cx: &mut TestAppConte
     assert_eq!(active_tab, diff_tab, "the diff tab stays active");
     let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().document().lines.clone());
     assert_eq!(lines, ["created"], "the hidden placeholder reopened");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same missing file open as a placeholder in two groups recovers in both when it is created.
+#[gpui::test]
+fn a_placeholder_open_in_two_groups_recovers_in_both(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("two-group-placeholder", "{}", cx);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "created").unwrap();
+    let placeholder = |workbench: &mut Workbench| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &target, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+    };
+    workbench.update(cx, |workbench, _| placeholder(workbench));
+    workbench.update(cx, |workbench, _| {
+        let group = workbench.editors.add_group(false);
+        workbench.editors.activate_group(group);
+        placeholder(workbench);
+    });
+    let order_before: Vec<u64> = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|editor| editor.document().path == target).map(|editor| editor.last_active).collect());
+    assert_eq!(order_before.len(), 2, "the placeholder is open in both groups");
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
+    });
+    cx.run_until_parked();
+    let recovered: Vec<(Option<crate::editor::OpenError>, Vec<String>, u64)> = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|editor| editor.document().path == target).map(|editor| (editor.document().open_error.clone(), editor.document().lines.clone(), editor.last_active)).collect());
+    assert_eq!(recovered.iter().map(|(error, _, _)| error.clone()).collect::<Vec<_>>(), [None, None], "both placeholders reopened");
+    assert!(recovered.iter().all(|(_, lines, _)| lines == &["created".to_string()]), "both tabs show the created text: {recovered:?}");
+    // The hidden group's placeholder keeps its activation order exactly; the active group's tab may be
+    // re-marked by `record_active_tab` during `editors_changed`, which only moves it newer.
+    assert_eq!(recovered[1].2, order_before[1], "the hidden placeholder keeps its activation order");
+    assert!(recovered[0].2 >= order_before[0], "the active placeholder is not made older: {recovered:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
