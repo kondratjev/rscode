@@ -119,6 +119,8 @@ impl Workbench {
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
         let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) else { return };
         let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
+        // The model identity changes under any background reload still in flight for this path.
+        self.bump_reload_generation(scheme, path);
         self.editors.reload(index, document);
         self.editors_changed(cx);
         cx.notify();

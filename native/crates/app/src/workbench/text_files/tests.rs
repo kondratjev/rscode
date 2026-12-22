@@ -250,6 +250,42 @@ fn a_missing_alias_placeholder_reopens_when_the_target_appears(cx: &mut TestAppC
         (document.open_error.clone(), document.lines.clone())
     });
     assert_eq!((open_error, lines), (None, vec!["created".to_string()]), "the hidden alias placeholder reopens when the target appears");
+    let active_path = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+    assert_eq!(active_path, outside, "automatic recovery does not switch the user's tab");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The direct folder-path recovery preserves the selection too: a hidden NotFound placeholder reopened by an
+/// `Added` event does not become the active editor.
+#[cfg(unix)]
+#[gpui::test]
+fn a_hidden_direct_placeholder_reopens_without_switching_tabs(cx: &mut TestAppContext) {
+    let (dir, workspace_dir, workbench, cx) = alias_workbench("direct-placeholder", |ws| std::fs::write(ws.join("direct.txt"), "direct").unwrap(), cx);
+    let direct = workspace_dir.join("direct.txt");
+    let outside = dir.join("outside.txt");
+    std::fs::write(&outside, "outside").unwrap();
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &direct, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &outside, "outside", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: direct.clone(), kind: ChangeType::Added }], cx);
+    });
+    cx.run_until_parked();
+    let (open_error, lines) = workbench.read_with(cx, |workbench, _| {
+        let document = workbench.editors.model("file", &direct).unwrap().document();
+        (document.open_error.clone(), document.lines.clone())
+    });
+    assert_eq!((open_error, lines), (None, vec!["direct".to_string()]), "the hidden placeholder reopened with its text");
+    let active_path = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+    assert_eq!(active_path, outside, "automatic recovery does not switch the user's tab");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -397,6 +433,29 @@ fn save_without_formatting_skips_the_save_participants(cx: &mut TestAppContext) 
     type_text(&workbench, " ", cx);
     run(&workbench, "workbench.action.files.save", Vec::new(), cx);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two overlapping background reloads cannot land out of order: a save landing while the first reload is still
+/// reading invalidates it, so the older text never replaces the newer one marked clean.
+#[gpui::test]
+fn a_stale_background_reload_does_not_replace_a_newer_model(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("stale-reload", "{}", cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one").unwrap();
+    open(&workbench, &file, cx);
+    std::thread::sleep(Duration::from_millis(20));
+    // A different size than "one", so the stat differs even within one mtime tick.
+    std::fs::write(&file, "two!").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    // A save lands before the queued reload reads (update_model stands in for finish_save's generation bump):
+    // its text is newer, the disk is back at the reload's version.
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_model("file", &file, "three", true, cx);
+    });
+    std::fs::write(&file, "two!").unwrap();
+    cx.run_until_parked();
+    assert_eq!(active_text(&workbench, cx), ("three".to_string(), false), "the stale reload is rejected");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

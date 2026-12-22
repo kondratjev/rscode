@@ -103,6 +103,10 @@ pub(super) struct TextFiles {
     /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
     /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
     provider_reload_generations: HashMap<(String, PathBuf), u64>,
+    /// Latest background reload generation per model: a reload applies only while its generation is still the
+    /// latest, so overlapping reloads cannot land out of order over a newer text.
+    reload_generations: HashMap<(String, PathBuf), u64>,
+    next_reload_generation: u64,
     next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
@@ -445,6 +449,8 @@ impl Workbench {
         self.close_save_error(&uri, cx);
         self.text_files.orphaned.remove(path);
         // An editor closed while its model was written has nothing left to mark.
+        // This save is newer than any background reload still reading the pre-save file.
+        self.bump_reload_generation(scheme, path);
         let Some(model) = self.editors.model_mut(scheme, path) else { return true };
         let was_dirty = model.is_dirty();
         model.mark_saved_at(version);
@@ -914,6 +920,10 @@ impl Workbench {
             model.mark_saved();
         }
         let Some(change) = change.or(eol_change) else { return false };
+        // Text landed: any background disk reload still in flight for this model is now stale (a reload applying
+        // its own text bumps past the older generations the same way). An identical-text echo lands nothing and
+        // leaves a pending reload to apply the disk state.
+        self.bump_reload_generation(scheme, path);
         self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
         true
     }
@@ -927,6 +937,7 @@ impl Workbench {
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
         self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
+        self.text_files.reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_files();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
@@ -1122,7 +1133,7 @@ impl Workbench {
                             for path in resolved {
                                 let Some(model) = workbench.editors.model(scheme, &path) else { continue };
                                 if model.document().open_error == Some(OpenError::NotFound) && !deleted {
-                                    workbench.reopen_file_editor(scheme, &path, false, false, cx);
+                                    workbench.reopen_preserving_selection(scheme, &path, cx);
                                     continue;
                                 }
                                 if model.document().open_error.is_some() || model.is_dirty() {
@@ -1155,7 +1166,7 @@ impl Workbench {
             let open_error = model.document().open_error.clone();
             if let Some(error) = open_error {
                 if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
-                    self.reopen_file_editor(scheme, &path, false, false, cx);
+                    self.reopen_preserving_selection(scheme, &path, cx);
                 }
                 continue;
             }
@@ -1203,23 +1214,61 @@ impl Workbench {
         cx.notify();
     }
 
-    /// `resolveFromFile` after a change on disk, off the foreground thread: the stat, read and decode run on the
-    /// background executor (a stalled mount must not freeze the window update), and the decoded text replaces the
-    /// model's as `updateModel` does, if the model is still there, clean, and its stat moved since it last saw
-    /// (`FILE_NOT_MODIFIED_SINCE`).
+    pub(super) fn bump_reload_generation(&mut self, scheme: &str, path: &Path) -> u64 {
+        self.text_files.next_reload_generation = self.text_files.next_reload_generation.wrapping_add(1);
+        let generation = self.text_files.next_reload_generation;
+        self.text_files.reload_generations.insert((scheme.to_string(), path.to_path_buf()), generation);
+        generation
+    }
+
+    /// Automatic recovery from a disk event must not switch the user's tab: `reopen_file_editor` activates the
+    /// recovered editor (a placeholder resolving), so the previous selection is restored after it.
+    fn reopen_preserving_selection(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
+        let active = self.editors.active().map(|editor| editor.model_id);
+        self.bump_reload_generation(scheme, path);
+        self.reopen_file_editor(scheme, path, false, false, cx);
+        if let Some(active) = active
+            && self.editors.active().map(|editor| editor.model_id) != Some(active)
+            && let Some(index) = self.editors.editors.iter().position(|editor| editor.model_id == active)
+        {
+            self.editors.activate(index);
+        }
+    }
+
+    /// `resolveFromFile` after a change on disk, off the foreground thread: the background executor stats the
+    /// file (skipping the read when the stat is the one the model last saw), reads and decodes it, and the
+    /// foreground applies the text as `updateModel` does and marks the model clean — only while this reload is
+    /// still the model's latest generation, the model is still there and clean, and its stat moved.
     fn reload_model(&mut self, scheme: &str, path: PathBuf, cx: &mut Context<Self>) {
         let Some(model) = self.editors.model(scheme, &path) else { return };
         let encoding = model.document().encoding.clone();
+        let generation = self.bump_reload_generation(scheme, &path);
+        let known = self.text_files.stats.get(&(scheme.to_string(), path.clone())).cloned();
         let scheme = scheme.to_string();
         let applied_path = path.clone();
         cx.spawn(async move |workbench, cx| {
             let read = cx.background_executor().spawn(async move {
-                let disk = stat(&path)?;
-                let bytes = std::fs::read(&path).ok()?;
-                Some((disk, encoding::decode(&bytes, &encoding)))
+                // Pair the bytes with the stat of the same version: stat, read, then stat again, retrying once
+                // if the file moved under the read (the next watcher event would reload anyway).
+                let mut pair = None;
+                for _ in 0..2 {
+                    let disk = stat(&path)?;
+                    if known == Some(disk) {
+                        return None;
+                    }
+                    let bytes = std::fs::read(&path).ok()?;
+                    if stat(&path) == Some(disk) {
+                        pair = Some((disk, bytes));
+                        break;
+                    }
+                }
+                pair.map(|(disk, bytes)| (disk, encoding::decode(&bytes, &encoding)))
             }).await;
             let Some((disk, text)) = read else { return };
             drop(workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.reload_generations.get(&(scheme.clone(), applied_path.clone())) != Some(&generation) {
+                    return;
+                }
                 let Some(model) = workbench.editors.model(&scheme, &applied_path) else { return };
                 if model.is_dirty() || model.document().open_error.is_some() {
                     return;
