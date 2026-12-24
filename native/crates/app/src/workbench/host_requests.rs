@@ -174,16 +174,15 @@ impl Workbench {
         }
         let document = match (scheme, provider_content) {
             (config::service::layout::LAYOUT_SETTINGS_SCHEME, _) => self.layout_settings_document(path).map_err(|error| serialized_error(&error))?,
-            (_, Value::Array(_)) => {
+            // The disk branch keeps the stat for the save conflict check, but only when it reads the provider's file: a
+            // `vscode-userdata` path keeps its query, and on Windows its `/C:/...` form (`uri_parts`).
+            (scheme, Value::Array(_)) if !on_disk(scheme) || Path::new(&crate::uri::fs_path("file", uri["authority"].as_str().unwrap_or_default(), uri["path"].as_str().unwrap_or_default())) != path => {
                 let bytes: Vec<u8> = serde_json::from_value(provider_content.clone()).expect("bytes from main_thread.rs");
                 TextDocument::from_bytes(scheme, path, &bytes, requested, &self.languages, &self.settings.lock().unwrap())
             }
             (_, Value::String(text)) => TextDocument::from_text(scheme, path, text, encoding::UTF8.into(), None, &self.languages, &self.settings.lock().unwrap()),
-            (scheme, _) if on_disk(scheme) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|error| serialized_error(&format!("cannot open {}. Detail: Unable to read file '{}' ({error})", uri_string(scheme, path), path.display())))?;
-                TextDocument::from_bytes(scheme, path, &bytes, requested, &self.languages, &self.settings.lock().unwrap())
-            }
+            (scheme, _) if on_disk(scheme) => self.read_document_with_encoding(scheme, path, requested)
+                .map_err(|error| serialized_error(&format!("cannot open {}. Detail: Unable to read file '{}' ({error})", uri_string(scheme, path), path.display())))?,
             // mainThreadDocuments.ts `_handleUntitledScheme`: an untitled model for the path, never over an existing file.
             ("untitled", _) if path.exists() => return Err(serialized_error(&format!("cannot open {}. Detail: file already exists", uri_string(scheme, path)))),
             ("untitled", _) => {
@@ -236,10 +235,15 @@ impl Workbench {
         if model.is_dirty() {
             return Err("Cannot re-open a dirty text document with different encoding. Save it first.".into());
         }
+        // Before the read, as `read_document_with_encoding`.
+        let stat = on_disk(scheme).then(|| super::text_files::stat(path)).flatten();
         let bytes = match on_disk(scheme) {
             true => Some(std::fs::read(path).map_err(|error| format!("Unable to read file '{}' ({error})", path.display()))?),
             false => provider_bytes,
         };
+        if let Some(stat) = stat {
+            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
+        }
         let settings = self.settings.lock().unwrap();
         let resource = on_disk(scheme).then_some(path);
         let detected = bytes.as_deref().and_then(|bytes| crate::encoding_guess::detect(bytes, &settings, resource, false));
@@ -434,6 +438,10 @@ impl Workbench {
         let (scheme, ref path) = uri_parts(uri)?;
         let Some(model) = self.editors.model_mut(scheme, path) else { return Ok(json!(false)) };
         model.mark_saved();
+        // The next save compares with the version the provider wrote.
+        if let Some(stat) = on_disk(scheme).then(|| super::text_files::stat(path)).flatten() {
+            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
+        }
         let model = self.editors.model(scheme, path).expect("just saved");
         self.host.send_saved(&self.editors, model, true);
         cx.notify();
@@ -451,7 +459,7 @@ impl Workbench {
         let (scheme, ref path) = uri_parts(uri)?;
         if !self.enter_requested_modal_group(&options["position"], window, cx) {
             self.activate_column(&options["position"], Some((scheme, path)));
-            let revealed = self.reveal_group(options, |editor| editor.document().is(scheme, path));
+            let revealed = self.reveal_group(options, |editor| editor.document().matches_tab_resource(scheme, path));
             if let Some(group) = revealed {
                 self.activate_group(group);
             } else if !super::editor_groups::explicit_group(&options["position"]) {
@@ -462,12 +470,12 @@ impl Workbench {
             }
         }
         let pinned = options["pinned"] == json!(true);
-        if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is(scheme, path)) {
+        if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().matches_tab_resource(scheme, path)) {
             self.editors.activate(index);
             if pinned {
                 self.editors.pin(index);
             }
-        } else if let Some(index) = self.editors.models.iter().position(|model| model.document().is(scheme, path)) {
+        } else if let Some(index) = self.editors.models.iter().position(|model| model.document().matches_tab_resource(scheme, path)) {
             // editorGroupView.ts pins a dirty editor when it opens.
             let preview = !pinned && !self.editors.models[index].is_dirty();
             self.editors.show_model(index, preview);
@@ -481,12 +489,18 @@ impl Workbench {
             return Err(serialized_error(&format!("Unable to resolve resource {scheme}:{}", path.display())));
         }
         self.marked_text = None;
+        // editorOptions.ts applyTextEditorOptions: `selectionSource ?? TextEditorSelectionSource.NAVIGATION`.
+        let source = options["selectionSource"].as_str().unwrap_or("code.navigation");
+        let (mut moved, mut scrolled, mut at_start) = (false, false, true);
         if !options["selection"].is_null() {
             let viewport = self.editors.viewport;
             let editor = self.editors.active_mut().expect("just shown");
             let (start, end) = selection_range(editor, &options["selection"]);
+            let before = (editor.selections.clone(), editor.scroll);
             editor.move_to(start, false);
             editor.move_to(end, true);
+            moved = editor.selections != before.0;
+            at_start = end == Position::new(0, 0);
             // editorOptions.ts applyTextEditorOptions: `TextEditorSelectionRevealType`, the center without one.
             let reveal = match options["selectionRevealType"].as_u64() {
                 Some(1) => VerticalReveal::CenterIfOutsideViewport,
@@ -495,11 +509,24 @@ impl Workbench {
                 _ => VerticalReveal::Center,
             };
             editor.reveal_range(start, end, reveal, viewport);
+            scrolled = editor.scroll != before.1;
         }
         if options["preserveFocus"] != json!(true) {
             window.focus(&self.editor_focus, cx);
         }
+        // historyService.ts hears the selection before the active editor changes, so a jump records its origin. The
+        // cursor of another file moves from its start (textFileEditor.ts `setInput`), also when it was there before.
+        if moved || !at_start && self.navigation_editor_changed() {
+            self.record_opened_selection(crate::navigation::Reason::of_source(source));
+        }
         self.editors_changed(cx);
+        if moved {
+            // The host and the editor's listeners hear the move once `editors_changed` told them the editor.
+            self.cursor_position_changed(Cursor { moved, source, reveal: Reveal::Nothing }, cx);
+        }
+        if scrolled {
+            self.editor_scrolled(cx);
+        }
         Ok(json!(snapshot_id(self.editors.active().expect("just shown"))))
     }
 
