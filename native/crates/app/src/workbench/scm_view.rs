@@ -1717,14 +1717,13 @@ impl Workbench {
     }
 
     /// scm.css `.monaco-decoration-badge-content` and `.monaco-icon-label::after`: a folder's bubble dot and a
-    /// resource's status letters share the 16px box, 11px semibold type and trailing gap (modernUI padding.css: 4px
-    /// contents padding plus 4px badge margin, the row's 8px right padding). Both center their last character
-    /// (`alignBadgeLastCharacter: true`, scmViewPane.ts `renderElement` and `renderCompressedElements`).
+    /// resource's status letters end at the row's 8px right padding (modernUI padding.css). The letters center their
+    /// last character in a 16px box (`alignBadgeLastCharacter: true`); the dot is as wide as its 11px glyph.
     pub(super) fn scm_decoration_badge(&self, decoration: Option<&crate::decorations::Decoration>, foreground: Rgba, selector: Option<String>) -> Option<Div> {
         let decoration = decoration?;
         let color = decoration.color.as_deref().and_then(|color| self.theme.color(color)).unwrap_or(foreground);
         let badge = if decoration.bubbled {
-            self.icon("circle-filled", 16., 11., color).flex_none().ml(px(5.)).opacity(0.4)
+            self.icon("circle-filled", 11., 11., color).flex_none().ml(px(5.)).opacity(0.4)
         } else {
             let letter = decoration.letter.clone()?;
             let badge = div().flex_none().ml(px(5.)).h(px(16.)).flex().items_center().whitespace_nowrap().text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).opacity(0.75).text_color(color);

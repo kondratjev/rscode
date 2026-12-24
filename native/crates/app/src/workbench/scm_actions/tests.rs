@@ -475,8 +475,8 @@ fn the_changes_tree_draws_indent_guides(cx: &mut TestAppContext) {
 
 /// scmViewPane.ts `shouldAlignSCMTreeIconsAndTwisties` and views.css `align-icons-and-twisties`: in tree mode a
 /// theme with folder icons keeps the twistie space on a file row, so a file's icon lines up with a folder's icon at
-/// the same depth. scm.css `/` modernUI padding.css: a folder's bubble dot and a file's status letters share the same
-/// trailing 16px box, and iconlabel.css `.label-separator` halves the `/` between compressed folder names.
+/// the same depth. scm.css `/` modernUI padding.css: a folder's bubble dot (11px) and a file's status letters (a
+/// 16px box) end at the same edge, and iconlabel.css `.label-separator` halves the `/` between compressed folder names.
 #[gpui::test]
 fn the_changes_tree_aligns_a_files_icon_with_a_folders_icon(cx: &mut TestAppContext) {
     let (workbench, _receiver, cx) = workbench_in("scm-tree-icon-indent", cx);
@@ -514,8 +514,8 @@ fn the_changes_tree_aligns_a_files_icon_with_a_folders_icon(cx: &mut TestAppCont
     assert_eq!(f32::from(file.origin.x - folder.origin.x), 0., "a file's icon lines up with a folder's icon at the same depth");
     let folder_badge = cx.debug_bounds(if cfg!(windows) { "scm-folder-badge-0-2-lib\\sub" } else { "scm-folder-badge-0-2-lib/sub" }).expect("the folder shows its bubbling children");
     let file_badge = cx.debug_bounds("scm-resource-badge-0-2-2").expect("the file shows its status letter");
-    assert_eq!(folder_badge.origin.x, file_badge.origin.x, "the folder bubble lines up with the file status box");
-    assert_eq!((f32::from(folder_badge.size.width), f32::from(folder_badge.size.height)), (16., 16.), "the folder bubble takes the 16px trailing box");
+    assert_eq!(folder_badge.right(), file_badge.right(), "the folder bubble ends where the file status box does");
+    assert_eq!((f32::from(folder_badge.size.width), f32::from(folder_badge.size.height)), (11., 11.), "the folder bubble is as wide as its glyph");
     assert_eq!((f32::from(file_badge.size.width), f32::from(file_badge.size.height)), (16., 16.), "the file status box is 16px square");
     let file_row = cx.debug_bounds("scm-resource-0-2-2").expect("the tree shows the root file row");
     assert_eq!(f32::from(file_row.right() - file_badge.right()), 8., "the status box keeps the row's 8px trailing gap");
