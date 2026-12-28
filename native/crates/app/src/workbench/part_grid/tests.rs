@@ -558,6 +558,9 @@ fn customize_layout_shows_the_layout_live_and_restores_the_defaults(cx: &mut Tes
         "-Quick Input Position",
     ]);
     assert_eq!(shown[15..17], ["$(arrow-up) Top $(check)", "$(circle) Center"]);
+    assert!(shown.contains(&"-Layout Density".to_string()), "the Layout Density section shows under modernUI: false: {shown:?}");
+    assert!(shown.contains(&"$(layout-density-default) Default $(check)".to_string()), "{shown:?}");
+    assert!(shown.contains(&"$(layout-density-compact) Compact".to_string()), "{shown:?}");
     assert_eq!(shown[shown.len() - 4..], ["-Modes", "$(screen-full) Full Screen", "$(target) Zen Mode", "$(layout-centered) Centered Layout"]);
 
     // The Panel row's eye button shows the panel; the row follows.

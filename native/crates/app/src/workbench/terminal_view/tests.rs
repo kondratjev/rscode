@@ -88,8 +88,13 @@ fn terminal_metrics_ignore_explicit_modern_ui_false(cx: &mut gpui::TestAppContex
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
-    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    let dir = std::env::temp_dir().join(format!("code-gpui-terminal-modernui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
     workbench.update(cx, |workbench, _| workbench.update_setting("workbench.experimental.modernUI", serde_json::json!(false)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.setting("workbench.experimental.modernUI").clone()), serde_json::json!(false), "the false setting took effect");
     cx.simulate_resize(size(px(1024.), px(768.)));
     workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.new", Vec::new(), window, cx));
     cx.run_until_parked();
@@ -97,6 +102,7 @@ fn terminal_metrics_ignore_explicit_modern_ui_false(cx: &mut gpui::TestAppContex
     let (scrollbar, grid_top) = workbench.read_with(cx, |workbench, _| (workbench.terminal_scrollbar_width(), workbench.terminal_view.instance(id).unwrap().grid_top));
     assert_eq!(scrollbar, f32::from(super::grid::SCROLLBAR_WIDTH_MODERN));
     assert_eq!(grid_top, super::grid::PADDING_BLOCK);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The quiet-fail ui-pair: a 710px panel fits 97 columns in the reference, Menlo 12 at 2x taking 14 device pixels.
