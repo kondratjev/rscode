@@ -121,12 +121,12 @@ impl Workbench {
     /// on the background executor, for every matching tab; the recovery applies on the foreground only while
     /// this reopen is still the model's latest generation and each tab is still the one that was found.
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
-        // Every group holding the path recovers, not only the first: capture each tab's model id, because
-        // the read is pending while the user may switch groups, move the tab to another group, or close
-        // preceding tabs — the tab is found again by identity when the read completes, in whichever group
-        // holds it then, never by a captured position or group.
-        let mut found: Vec<u32> = self.editors.editors.iter().filter_map(|editor| editor.document().is_on_disk(scheme, path).then_some(editor.model_id)).collect();
-        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| editor.document().is_on_disk(scheme, path).then_some(editor.model_id))));
+        // Every group holding the path recovers, not only the first: capture each tab's model, because the
+        // read is pending while the user may switch groups, move the tab, close it, or split a copy of it
+        // (a copy shares the model under a new tab id) — a tab is found again when the read completes by
+        // holding that model, in whichever group holds it then, never by a captured position, group, or id.
+        let mut found: Vec<crate::editor::SharedModel> = self.editors.editors.iter().filter_map(|editor| editor.document().is_on_disk(scheme, path).then_some(editor.model.clone())).collect();
+        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| editor.document().is_on_disk(scheme, path).then_some(editor.model.clone()))));
         if found.is_empty() {
             return;
         }
@@ -146,13 +146,13 @@ impl Workbench {
                 // whichever group it now sits, on the single model read above — recovered tabs cannot
                 // diverge into independent edits the path-keyed stat cannot tell apart. It runs only if a
                 // found tab is still there (checked by model id, in any group, after moves and switches).
-                let still_there = found.iter().any(|model_id| workbench.editors.all_tabs().any(|editor| editor.model_id == *model_id && editor.document().is_on_disk(&scheme, &applied_path)));
+                let still_there = found.iter().any(|model| workbench.editors.all_tabs().any(|editor| std::rc::Rc::ptr_eq(&editor.model, model) && editor.document().is_on_disk(&scheme, &applied_path)));
                 if !still_there {
                     return;
                 }
                 // A healthy tab already showing this path keeps its text (unsaved edits included): the
                 // placeholders resolve onto its model instead of the disk bytes just read.
-                let healthy = workbench.editors.all_tabs().find(|editor| !found.contains(&editor.model_id) && editor.document().is_on_disk(&scheme, &applied_path) && editor.document().open_error.is_none()).map(|editor| {
+                let healthy = workbench.editors.all_tabs().find(|editor| !found.iter().any(|model| std::rc::Rc::ptr_eq(&editor.model, model)) && editor.document().is_on_disk(&scheme, &applied_path) && editor.document().open_error.is_none()).map(|editor| {
                     let document = editor.document();
                     (document.lines.join("\n"), document.encoding.clone(), document.language_id.clone())
                 });

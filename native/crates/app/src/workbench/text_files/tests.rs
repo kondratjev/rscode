@@ -532,6 +532,43 @@ fn a_placeholder_moved_to_another_group_during_the_read_still_recovers(cx: &mut 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A split copy made while the recovery read is pending recovers too, even after the original tab closes:
+/// the copy shares the captured model under a new tab id, so the completion matches by model, not by tab.
+#[gpui::test]
+fn a_split_placeholder_copy_recovers_after_the_original_closes(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("split-placeholder", "{}", cx);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "created").unwrap();
+    let first_group = workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &target, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+        workbench.editors.id
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
+    });
+    // Split a copy into a new group (same model, new tab id), close the original, then let the read land.
+    let second_group = workbench.update(cx, |workbench, _| {
+        let group = workbench.editors.add_group(false);
+        let copy = workbench.editors.copy_active().expect("the placeholder is active");
+        workbench.with_group(group, |workbench| workbench.insert_moved_editor(copy));
+        workbench.editors.close(0);
+        group
+    });
+    cx.run_until_parked();
+    let (open_error, lines) = workbench.read_with(cx, |workbench, _| {
+        let document = workbench.editors.model("file", &target).unwrap().document();
+        (document.open_error.clone(), document.lines.clone())
+    });
+    assert_eq!((open_error, lines), (None, vec!["created".to_string()]), "the split copy recovered after the original closed");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), first_group, "the active group did not switch");
+    let _ = second_group;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn new_untitled_files_are_named_by_their_first_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("untitled", "{}", cx);
