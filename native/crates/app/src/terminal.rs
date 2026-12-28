@@ -8,6 +8,7 @@ pub mod completion_item;
 pub mod completion_model;
 pub mod completion_service;
 pub mod keys;
+pub mod kitty_keyboard;
 pub mod label;
 pub mod link_parsing;
 pub mod mouse;
@@ -50,6 +51,7 @@ pub struct ShellLaunchConfig {
     pub name: Option<String>,
     pub executable: PathBuf,
     pub args: Vec<String>,
+    pub injected_args: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub icon: Option<String>,
@@ -278,7 +280,8 @@ impl TerminalInstance {
         let (sender, receiver) = unbounded();
         let flow_control = FlowControl::new();
         let launch = &self.launch;
-        match Pty::spawn(&launch.executable, &launch.args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
+        let args = launch.injected_args.as_ref().unwrap_or(&launch.args);
+        match Pty::spawn(&launch.executable, args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
             Ok(pty) => {
                 self.pid = Some(pty.pid);
                 self.pty = Some(pty);
@@ -759,7 +762,7 @@ impl TerminalInstance {
         self.term.clear_selection();
     }
 
-    /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`) changed.
+    /// The settings xterm.js reads live (`scrollback`, `wordSeparators`, `cursorStyle`, `vtExtensions`) changed.
     pub fn configure(&mut self, config: Config) {
         self.term.set_options(config);
     }

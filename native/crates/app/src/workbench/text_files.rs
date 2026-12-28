@@ -80,7 +80,7 @@ pub(super) enum SaveError {
 }
 
 /// `IFileStat` of a model's file as last read or written: its modification time and size (the etag's parts).
-type Stat = (SystemTime, u64);
+pub(super) type Stat = (SystemTime, u64);
 
 #[derive(Default)]
 pub(super) struct TextFiles {
@@ -97,6 +97,8 @@ pub(super) struct TextFiles {
     /// `pendingResolveSaveConflictMessages`: the conflict editor's help messages.
     pub conflict_messages: Vec<u64>,
     pub(super) watcher: Option<Watcher>,
+    /// workspaceWatcher.ts `watchedWorkspaces`: the folders with their excludes, by watch id.
+    pub(super) watched_folders: HashMap<(PathBuf, Vec<String>), u64>,
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
@@ -229,12 +231,20 @@ impl Workbench {
 
     /// A model of a disk provider's resource (`on_disk`), its stat kept for the save conflict check.
     pub(super) fn read_document(&mut self, scheme: &str, path: &Path) -> std::io::Result<TextDocument> {
+        let bytes = self.read_bytes(scheme, path)?;
+        Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
+    }
+
+    /// The file's bytes, with its stat kept for the save conflict check: a file resolved without a tab needs it too.
+    pub(super) fn read_bytes(&mut self, scheme: &str, path: &Path) -> std::io::Result<Vec<u8>> {
         files::unc::check_unc_access(path)?;
+        // Before the read: a write in between then fails the next save instead of being overwritten.
+        let stat = stat(path);
         let bytes = std::fs::read(path)?;
-        if let Some(stat) = stat(path) {
+        if let Some(stat) = stat {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
-        Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
+        Ok(bytes)
     }
 
     /// A file editor's model as `TextFileEditor.setInput` resolves it: a file over `workbench.editorLargeFileConfirmation`
@@ -640,7 +650,7 @@ impl Workbench {
     pub(super) fn reserve_draft_close(&mut self, origin: &Rc<CloseOrigin>) -> bool {
         self.text_files.closing_drafts.retain(|save| save.strong_count() > 0);
         if self.text_files.closing_drafts.iter().filter_map(Weak::upgrade).any(|save| save.path == origin.path && save.is_current(self)) {
-            self.notify_error("This draft is already being saved.");
+            self.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#draftSaving", "This draft is already being saved.", &[]));
             return false;
         }
         self.text_files.closing_drafts.push(Rc::downgrade(origin));
@@ -696,10 +706,10 @@ impl Workbench {
             Err(error) => {
                 let reason = match error {
                     SaveError::Other(text) => text,
-                    SaveError::ModifiedSince => "The destination changed on disk.".to_string(),
-                    _ => "The destination is not writable.".to_string(),
+                    SaveError::ModifiedSince => crate::nls::localize_args("rscode/workbench/textFiles#destinationChanged", "The destination changed on disk.", &[]),
+                    _ => crate::nls::localize_args("rscode/workbench/textFiles#destinationNotWritable", "The destination is not writable.", &[]),
                 };
-                self.notify_error(format!("Could not save '{}'. {reason}", target.display()));
+                self.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#couldNotSave", "Could not save '{0}'. {1}", &[&target.to_string_lossy(), &reason]));
                 false
             }
         };
@@ -709,7 +719,7 @@ impl Workbench {
 
     fn close_destination_unavailable(&mut self, path: &Path) {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        self.notify_error(format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."));
+        self.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#destinationUnavailable", "Cannot safely save '{0}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination.", &[&name]));
     }
 
     /// `doSaveAsTextFile` and `editorService.saveAs`: the target's model takes the source's text, encoding, more
@@ -781,9 +791,18 @@ impl Workbench {
             }
             None => {
                 self.editors.activate(index);
-                let model = self.editors.models.iter().position(|model| model.document().is("file", target)).expect("opened by the save");
-                self.editors.show_model(model, false);
-                self.editors.close(index);
+                match self.editors.models.iter().position(|model| model.document().is("file", target)) {
+                    Some(model) => {
+                        self.editors.show_model(model, false);
+                        self.editors.close(index);
+                    }
+                    // Only another group shows it: one model for both.
+                    None => {
+                        let model = self.editors.model("file", target).expect("opened by the save").model.clone();
+                        self.editors.replace_model(index, model);
+                        self.editors.pin(index);
+                    }
+                }
             }
         }
     }
@@ -943,29 +962,49 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`.
+    /// `files_changed`. Called again when the folders or the settings change, it keeps the watches
+    /// whose path and excludes stay: a large folder takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
+        let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
+        let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // A folder that leaves waits for the queue, and the others behind it: without end in a mount that does not
+        // answer. They get a new watcher.
+        let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
+        let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
+        if self.text_files.watcher.is_none() || is_held_back {
+            // Without one the next change tries again: the folders that leave are still in `watched_folders`.
+            let Some(watcher) = self.new_file_watcher(cx) else { return };
+            self.text_files.watcher = Some(watcher);
+            self.text_files.watched_folders.clear();
+            self.text_files.watched_files.clear();
+        }
+        let watcher = self.text_files.watcher.as_mut().expect("made above");
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
+        // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
+        watcher.queue_unwatch_all(ended);
+        for request in requests {
+            if !self.text_files.watched_folders.contains_key(&request) {
+                self.text_files.next_watch += 1;
+                watcher.queue_watch(self.text_files.next_watch, request.0.clone(), true, request.1.clone());
+                self.text_files.watched_folders.insert(request, self.text_files.next_watch);
+            }
+        }
+        self.watch_visible_files();
+    }
+
+    fn new_file_watcher(&self, cx: &mut Context<Self>) -> Option<Watcher> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
         let file_changes = self.file_changes.clone();
-        let mut watcher = match Watcher::new(move |changes| {
+        let watcher = Watcher::new(move |changes| {
             file_changes.publish(&changes);
             drop(sender.unbounded_send(changes));
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => return eprintln!("[File Watcher] {error}"),
-        };
+        })
+        .inspect_err(|error| eprintln!("[File Watcher] {error}"))
+        .ok()?;
         watcher.on_error(self.watch_errors.clone());
-        let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
-        let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
-        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
-        for (folder, excludes) in watched {
-            self.text_files.next_watch += 1;
-            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
-        }
         self.file_changes.set_workspace_watcher(&watcher);
-        self.text_files.watcher = Some(watcher);
-        self.watch_visible_files();
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx)).is_err() {
@@ -974,6 +1013,7 @@ impl Workbench {
             }
         })
         .detach();
+        Some(watcher)
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the out-of-workspace resources of the active editor of every
@@ -1086,6 +1126,39 @@ impl Workbench {
         std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
     }
 
+    /// Applies one alias-resolved change to the open model at `path` (the event named the file by another
+    /// path): a missing-file placeholder reopens, a clean model reloads, a deleted file orphans its model.
+    fn apply_resolved_alias(&mut self, scheme: &str, path: &Path, deleted: bool, cx: &mut Context<Self>) {
+        let Some(model) = self.editors.model(scheme, path) else { return };
+        if model.document().open_error == Some(OpenError::NotFound) && !deleted {
+            self.reopen_file_editor(scheme, path, false, false, cx);
+            return;
+        }
+        if model.document().open_error.is_some() || model.is_dirty() {
+            return;
+        }
+        if deleted {
+            if !self.text_files.orphaned.contains(path) {
+                let scheme = scheme.to_string();
+                let path = path.to_path_buf();
+                cx.spawn(async move |workbench, cx| {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    if !path.exists() {
+                        let _ = workbench.update(cx, |workbench, cx| workbench.file_deleted(&scheme, path, cx));
+                    }
+                })
+                .detach();
+            }
+        } else {
+            self.text_files.orphaned.remove(path);
+            self.reload_model(scheme, path.to_path_buf(), cx);
+            if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, path).is_some() {
+                let _ = self.read_conflict_resolution_model(scheme, path, cx);
+            }
+            cx.notify();
+        }
+    }
+
     /// `onDidFilesChange`: a clean model whose file was updated or added reads it again; a deleted file orphans
     /// its model once it is still gone 100 ms later (#13665), or closes its clean editors with
     /// `workbench.editor.closeOnFileDelete`; a file added back ends the orphan state.
@@ -1103,7 +1176,54 @@ impl Workbench {
             }
         }
         // FileUserDataProvider.handleFileChanges: a disk change reaches the `vscode-userdata` model of the path too.
-        let resources = changes.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
+        // Read once: a branch switch changes thousands of files, few of them open.
+        let open: HashSet<PathBuf> = self.editors.all_editors().map(|model| model.document().path.clone()).collect();
+        let (matched, unmatched): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| open.contains(&change.path));
+        // A change at a path no model is open under can still name an open file through a link: those resolve
+        // on the background executor in one pass, instead of every open model being canonicalized here.
+        let candidates: Vec<(String, PathBuf)> = self.editors.all_editors().filter_map(|model| {
+            let document = model.document();
+            (on_disk(&document.scheme) && files::unc::is_unc_access_allowed(&document.path)).then(|| (document.scheme.clone(), document.path.clone()))
+        }).collect();
+        if !unmatched.is_empty() && !candidates.is_empty() {
+            let resolved_path = Self::resolved_path;
+            cx.spawn(async move |workbench, cx| {
+                let resolved = cx.background_executor().spawn(async move {
+                    // Each candidate resolves once, whatever the batch size; Matches deduplicate by target.
+                    let mut by_resolved: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
+                    for (scheme, candidate) in &candidates {
+                        if let Some(real) = resolved_path(candidate) {
+                            by_resolved.entry(real).or_default().push((scheme.clone(), candidate.clone()));
+                        }
+                    }
+                    let mut resolved = Vec::new();
+                    let mut seen: HashSet<(String, PathBuf, bool)> = HashSet::new();
+                    for change in &unmatched {
+                        if !files::unc::is_unc_access_allowed(&change.path) {
+                            continue;
+                        }
+                        let Some(real) = resolved_path(&change.path) else { continue };
+                        let deleted = change.kind == ChangeType::Deleted;
+                        for (scheme, candidate) in by_resolved.get(&real).into_iter().flatten() {
+                            if seen.insert((scheme.clone(), candidate.clone(), deleted)) {
+                                resolved.push((scheme.clone(), candidate.clone(), deleted));
+                            }
+                        }
+                    }
+                    resolved
+                }).await;
+                if resolved.is_empty() {
+                    return;
+                }
+                drop(workbench.update(cx, |workbench, cx| {
+                    for (scheme, path, deleted) in resolved {
+                        workbench.apply_resolved_alias(&scheme, &path, deleted, cx);
+                    }
+                }));
+            })
+            .detach();
+        }
+        let resources = matched.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
         for (scheme, change) in resources {
                         // The delivering watch may name the file by a folder path while an open model addresses it through a
             // link into that folder (the registrar covered the alias's flat watch). Resolving which models those
@@ -1128,29 +1248,7 @@ impl Workbench {
                         }
                         drop(workbench.update(cx, |workbench, cx| {
                             for path in resolved {
-                                let Some(model) = workbench.editors.model(scheme, &path) else { continue };
-                                if model.document().open_error == Some(OpenError::NotFound) && !deleted {
-                                    workbench.reopen_file_editor(scheme, &path, false, false, cx);
-                                    continue;
-                                }
-                                if model.document().open_error.is_some() || model.is_dirty() {
-                                    continue;
-                                }
-                                if deleted {
-                                    if !workbench.text_files.orphaned.contains(&path) {
-                                        cx.spawn(async move |workbench, cx| {
-                                            cx.background_executor().timer(Duration::from_millis(100)).await;
-                                            if !path.exists() {
-                                                let _ = workbench.update(cx, |workbench, cx| workbench.file_deleted(scheme, path, cx));
-                                            }
-                                        })
-                                        .detach();
-                                    }
-                                } else {
-                                    workbench.text_files.orphaned.remove(&path);
-                                    workbench.reload_model(scheme, path.clone(), cx);
-                                    cx.notify();
-                                }
+                                workbench.apply_resolved_alias(scheme, &path, deleted, cx);
                             }
                         }));
                     })
@@ -1403,7 +1501,8 @@ pub(super) fn read_editor_file(path: &Path, unlimited: bool, as_text: bool, limi
     FileRead::Bytes(bytes, stat(path))
 }
 
-fn stat(path: &Path) -> Option<Stat> {
+pub(super) fn stat(path: &Path) -> Option<Stat> {
+
     files::unc::check_unc_access(path).ok()?;
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))

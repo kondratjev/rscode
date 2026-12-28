@@ -142,44 +142,30 @@ impl Workbench {
                 if workbench.text_files.reload_generations.get(&(scheme.clone(), applied_path.clone())) != Some(&generation) {
                     return;
                 }
-                // One text model per path: the first recovered tab's model is shared by every other recovered
-                // tab (and by a healthy tab already showing the path), so two recovered tabs cannot diverge
-                // into independent edits the path-keyed stat cannot tell apart. Documents are built under a
-                // settings lock that ends before each reload, whose view-state restore locks settings again.
-                let mut shared: Option<crate::editor::SharedModel> = None;
-                let mut recovered = false;
-                for model_id in found {
-                    let located = workbench.editors.editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (workbench.editors.id, index))
-                        .or_else(|| workbench.editors.other_groups.iter().find_map(|state| state.editors.iter().position(|editor| editor.model_id == model_id && editor.document().is_on_disk(&scheme, &applied_path)).map(|index| (state.id, index))));
-                    let Some((group_id, index)) = located else { continue };
-                    if shared.is_none() {
-                        shared = workbench.editors.all_tabs().find(|editor| editor.model_id != model_id && editor.document().is(&scheme, &applied_path) && editor.document().open_error.is_none()).map(|editor| editor.model.clone());
-                    }
-                    if let Some(model) = &shared {
-                        if group_id == workbench.editors.id {
-                            workbench.editors.reload_inactive_shared(index, model.clone());
-                        } else {
-                            workbench.editors.reload_inactive_in_group_shared(group_id, index, model.clone());
-                        }
-                    } else {
-                        let document = {
-                            let settings = workbench.settings.clone();
-                            let settings = settings.lock().unwrap();
-                            workbench.document_from_read(&scheme, &applied_path, as_text, &settings, read.clone())
-                        };
-                        if group_id == workbench.editors.id {
-                            workbench.editors.reload_inactive(index, document);
-                        } else {
-                            workbench.editors.reload_inactive_in_group(group_id, index, document);
-                        }
-                        shared = if group_id == workbench.editors.id {
-                            workbench.editors.editors.get(index).map(|editor| editor.model.clone())
-                        } else {
-                            workbench.editors.other_groups.iter().find(|state| state.id == group_id).and_then(|state| state.editors.get(index)).map(|editor| editor.model.clone())
-                        };
-                    }
-                    recovered = true;
+                // One text model per path: `resolve_placeholder` puts every editor of this path, in
+                // whichever group it now sits, on the single model read above — recovered tabs cannot
+                // diverge into independent edits the path-keyed stat cannot tell apart. It runs only if a
+                // found tab is still there (checked by model id, in any group, after moves and switches).
+                let still_there = found.iter().any(|model_id| workbench.editors.all_tabs().any(|editor| editor.model_id == *model_id && editor.document().is_on_disk(&scheme, &applied_path)));
+                if !still_there {
+                    return;
                 }
+                // A healthy tab already showing this path keeps its text (unsaved edits included): the
+                // placeholders resolve onto its model instead of the disk bytes just read.
+                let healthy = workbench.editors.all_tabs().find(|editor| !found.contains(&editor.model_id) && editor.document().is_on_disk(&scheme, &applied_path) && editor.document().open_error.is_none()).map(|editor| {
+                    let document = editor.document();
+                    (document.lines.join("\n"), document.encoding.clone(), document.language_id.clone())
+                });
+                let document = {
+                    let settings = workbench.settings.clone();
+                    let settings = settings.lock().unwrap();
+                    match &healthy {
+                        Some((text, encoding, language)) => crate::editor::TextDocument::from_text(&scheme, &applied_path, text, encoding.clone(), Some(language), &workbench.languages, &settings),
+                        None => workbench.document_from_read(&scheme, &applied_path, as_text, &settings, read),
+                    }
+                };
+                workbench.editors.resolve_placeholder(document);
+                let recovered = true;
                 if recovered {
                     workbench.editors_changed(cx);
                     cx.notify();
