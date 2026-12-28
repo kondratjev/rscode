@@ -277,6 +277,26 @@ fn shrink_tabs_continue_to_use_available_space_for_exceptionally_long_labels(cx:
     }
 }
 
+/// Modern pinned tabs on their own row wrap at their modern widths: three shrink tabs of 80px do not fit
+/// a 230px strip, so the third wraps under the second (the pill gutter rides inside the measured bounds).
+#[gpui::test]
+fn wrapped_pinned_tabs_wrap_at_the_modern_compact_width(cx: &mut TestAppContext) {
+    let mut tabs = Tabs::new("pinned-wrap-modern", &["pinned-a.ts", "pinned-b.ts", "pinned-c.ts", SHORT], cx);
+    tabs.style("pill");
+    tabs.wb.update(tabs.cx, |wb, _| {
+        for index in 0..3 {
+            wb.editors.stick(index);
+        }
+    });
+    tabs.set(json!({"workbench.editor.pinnedTabSizing": "shrink", "workbench.editor.pinnedTabsOnSeparateRow": true, "workbench.editor.wrapTabs": true}));
+    tabs.layout(230.);
+    tabs.layout(230.);
+    let first = tabs.tab(1);
+    assert!(first.size.width >= px(80.) && first.size.width <= px(82.), "{first:?}");
+    assert!(tabs.tab(2).top() >= first.bottom(), "the third pinned tab wraps: {:?}", tabs.tab(2));
+    assert!(tabs.tab(3).top() >= tabs.tab(2).bottom(), "the unpinned tab follows on its own row: {:?}", tabs.tab(3));
+}
+
 #[gpui::test]
 fn wrapped_fit_tabs_reserve_editor_actions_across_repeated_layouts(cx: &mut TestAppContext) {
     let mut tabs = Tabs::new("actions", &[SHORT, LONG], cx);

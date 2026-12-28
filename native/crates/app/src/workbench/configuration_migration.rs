@@ -561,7 +561,9 @@ mod tests {
 	"extensions.autoUpdate": "onlyEnabledExtensions",
 	"search.experimental.quickAccess.preserveInput": true,
 	"workbench.startupEditor": "agentSessionsWelcomePage",
-	"workbench.editor.experimental.newTabButton": true
+	"workbench.editor.experimental.newTabButton": true,
+	"workbench.experimental.floatingPanels": true,
+	"workbench.experimental.styleOverrides": ["x"]
 }"#;
         let (dir, mut settings) = settings_with("contributions", user, "{}");
         migrate_configurations(&mut settings);
@@ -586,6 +588,10 @@ mod tests {
         assert_eq!(value("workbench.startupEditor"), Some(json!("welcomePage")));
         assert_eq!(value("workbench.editor.experimental.newTabButton"), None);
         assert_eq!(value("workbench.editor.newTabButton"), Some(json!(true)));
+        // The old Modern UI keys only go: they switched on what is always on, so nothing replaces them.
+        assert_eq!(value("workbench.experimental.floatingPanels"), None);
+        assert_eq!(value("workbench.experimental.styleOverrides"), None);
+        assert_eq!(value("workbench.experimental.modernUI"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -503,6 +503,9 @@ fn customize_layout_shows_the_layout_live_and_restores_the_defaults(cx: &mut Tes
     let (workbench, window_cx) = open(Some(dir.clone()), &stores, cx);
     let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
     workbench.update(window_cx, |workbench, _| *workbench.settings.lock().unwrap() = settings);
+    // The whole flow runs under an explicit `workbench.experimental.modernUI: false`: the Layout Density
+    // section is shown regardless (the setting is read nowhere).
+    workbench.update(window_cx, |workbench, _| workbench.update_setting("workbench.experimental.modernUI", serde_json::json!(false)));
     let run = |command: &'static str, cx: &mut VisualTestContext| {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
         cx.run_until_parked();

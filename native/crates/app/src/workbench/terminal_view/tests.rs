@@ -81,6 +81,24 @@ fn a_tab_row_is_inset_and_its_label_is_one_line_of_text(cx: &mut gpui::TestAppCo
     assert_eq!(icon.origin.x, prefix.right());
 }
 
+/// An explicit `workbench.experimental.modernUI: false` keeps the modern terminal metrics: the 10px
+/// scrollbar and the padded grid top.
+#[gpui::test]
+fn terminal_metrics_ignore_explicit_modern_ui_false(cx: &mut gpui::TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update(cx, |workbench, _| workbench.update_setting("workbench.experimental.modernUI", serde_json::json!(false)));
+    cx.simulate_resize(size(px(1024.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.terminal.new", Vec::new(), window, cx));
+    cx.run_until_parked();
+    let id = workbench.update(cx, |workbench, _| workbench.terminal_view.group_instances()[0][0]);
+    let (scrollbar, grid_top) = workbench.read_with(cx, |workbench, _| (workbench.terminal_scrollbar_width(), workbench.terminal_view.instance(id).unwrap().grid_top));
+    assert_eq!(scrollbar, f32::from(super::grid::SCROLLBAR_WIDTH_MODERN));
+    assert_eq!(grid_top, super::grid::PADDING_BLOCK);
+}
+
 /// The quiet-fail ui-pair: a 710px panel fits 97 columns in the reference, Menlo 12 at 2x taking 14 device pixels.
 #[test]
 fn columns_divide_by_the_rendered_cell_not_the_advance() {
