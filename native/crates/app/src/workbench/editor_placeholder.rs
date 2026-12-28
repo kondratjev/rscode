@@ -121,12 +121,19 @@ impl Workbench {
     /// on the background executor, for every matching tab; the recovery applies on the foreground only while
     /// this reopen is still the model's latest generation and each tab is still the one that was found.
     pub(super) fn reopen_file_editor(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool, cx: &mut Context<Self>) {
-        // Every group holding the path recovers, not only the first: capture each tab's model, because the
-        // read is pending while the user may switch groups, move the tab, close it, or split a copy of it
-        // (a copy shares the model under a new tab id) — a tab is found again when the read completes by
-        // holding that model, in whichever group holds it then, never by a captured position, group, or id.
-        let mut found: Vec<(crate::editor::SharedModel, u32)> = self.editors.editors.iter().filter_map(|editor| editor.document().is_on_disk(scheme, path).then_some((editor.model.clone(), editor.model.borrow().version_id))).collect();
-        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| editor.document().is_on_disk(scheme, path).then_some((editor.model.clone(), editor.model.borrow().version_id)))));
+        // Every group holding the path recovers, not only the first: capture each tab's model weakly,
+        // because the read is pending while the user may switch groups, move the tab, close it, or split a
+        // copy of it (a copy shares the model under a new tab id) — a tab is found again when the read
+        // completes by holding that model, in whichever group holds it then, never by a captured position,
+        // group, or id. Weak, so a tab closed mid-read still retains its undo history on dispose. The match
+        // is the exact resource (case-insensitive only on Windows), as `resolve_placeholder` applies it: a
+        // case-variant tab is a different file whose edits must not cancel this recovery.
+        let matches = |editor: &crate::editor::OpenEditor| {
+            let document = editor.document();
+            document.is(scheme, path) || (cfg!(windows) && document.is_on_disk(scheme, path))
+        };
+        let mut found: Vec<(std::rc::Weak<std::cell::RefCell<crate::editor::TextModel>>, u32)> = self.editors.editors.iter().filter_map(|editor| matches(editor).then_some((std::rc::Rc::downgrade(&editor.model), editor.model.borrow().version_id))).collect();
+        found.extend(self.editors.other_groups.iter().flat_map(|state| state.editors.iter().filter_map(move |editor| matches(editor).then_some((std::rc::Rc::downgrade(&editor.model), editor.model.borrow().version_id)))));
         if found.is_empty() {
             return;
         }
@@ -149,8 +156,9 @@ impl Workbench {
                 // A captured model another path edited and saved while the read was pending has moved on:
                 // replacing it with the bytes read before that edit would lose the edit, so recovery waits.
                 let mut still_there = false;
-                for (model, version) in &found {
-                    if let Some(tab) = workbench.editors.all_tabs().find(|editor| std::rc::Rc::ptr_eq(&editor.model, model)) {
+                for (weak, version) in &found {
+                    let Some(model) = weak.upgrade() else { continue };
+                    if let Some(tab) = workbench.editors.all_tabs().find(|editor| std::rc::Rc::ptr_eq(&editor.model, &model)) {
                         if tab.model.borrow().version_id != *version {
                             return;
                         }
@@ -164,7 +172,7 @@ impl Workbench {
                 // placeholders resolve onto its model instead of the disk bytes just read.
                 let healthy = workbench.editors.all_tabs().find(|editor| {
                     let document = editor.document();
-                    !found.iter().any(|(model, _)| std::rc::Rc::ptr_eq(&editor.model, model))
+                    !found.iter().any(|(weak, _)| weak.upgrade().is_some_and(|model| std::rc::Rc::ptr_eq(&editor.model, &model)))
                         && (document.is(&scheme, &applied_path) || (cfg!(windows) && document.is_on_disk(&scheme, &applied_path)))
                         && document.open_error.is_none()
                 }).map(|editor| {

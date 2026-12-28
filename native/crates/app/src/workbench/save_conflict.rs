@@ -93,6 +93,8 @@ impl Workbench {
             let _ = self.read_conflict_resolution_model(scheme, path, cx);
             return;
         }
+        // Overlapping refreshes complete in read order, not event order: only the latest generation applies.
+        let generation = self.bump_reload_generation(CONFLICT_RESOLUTION_SCHEME, path);
         let scheme = scheme.to_string();
         let path = path.to_path_buf();
         let applied_path = path.clone();
@@ -100,6 +102,9 @@ impl Workbench {
             let read = cx.background_executor().spawn(async move { std::fs::read(&path) }).await;
             let Ok(bytes) = read else { return };
             drop(workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.reload_generations.get(&(CONFLICT_RESOLUTION_SCHEME.to_string(), applied_path.clone())) != Some(&generation) {
+                    return;
+                }
                 if workbench.editors.model(CONFLICT_RESOLUTION_SCHEME, &applied_path).is_none() {
                     return;
                 }

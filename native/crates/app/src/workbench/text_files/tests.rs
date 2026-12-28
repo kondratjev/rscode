@@ -623,9 +623,14 @@ fn an_edit_during_the_recovery_read_is_not_overwritten(cx: &mut TestAppContext) 
     workbench.update(cx, |workbench, cx| {
         workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
     });
-    // A workspace edit lands on the placeholder before the queued read completes.
-    workbench.update(cx, |workbench, cx| {
-        workbench.update_model("file", &target, "edited", false, cx);
+    // A user edit lands on the placeholder before the queued read completes, saved clean again: typing
+    // moves the model version without advancing the reload generation, so only the version guard rejects
+    // the recovery (removing it lets the disk text overwrite this edit and fails below).
+    workbench.update(cx, |workbench, _| {
+        let model = workbench.editors.model_mut("file", &target).unwrap();
+        let end = crate::editor::Position::new(0, model.document().lines[0].len());
+        model.execute_edits(vec![(crate::editor::Position::new(0, 0), end, "edited".to_string(), false)], None, crate::editor::EditReason::ApplyEdits);
+        model.mark_saved();
     });
     cx.run_until_parked();
     let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().document().lines.clone());
