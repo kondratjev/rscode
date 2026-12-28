@@ -1499,7 +1499,13 @@ impl EditorGroup {
         let resolved = OpenEditor::new(document, false, 0, self.undo_redo.clone());
         // The same case-insensitive match the recovery search uses, so a placeholder whose path differs
         // only in casing from the read document still resolves.
-        let is_placeholder = |editor: &OpenEditor| editor.document().is_on_disk(&resolved.document().scheme, &resolved.document().path);
+        // Exact resource match, case-insensitive only where the filesystem is: a case-variant path is a
+        // different file off Windows and must not be replaced by this path's document. An editor that became
+        // dirty while a read was pending keeps its edits.
+        let is_placeholder = |editor: &OpenEditor| {
+            let document = editor.document();
+            (document.is(&resolved.document().scheme, &resolved.document().path) || (cfg!(windows) && document.is_on_disk(&resolved.document().scheme, &resolved.document().path))) && !editor.is_dirty()
+        };
         let viewport = self.viewport;
         let mut replaced = Vec::new();
         for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {

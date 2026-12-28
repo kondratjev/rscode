@@ -569,6 +569,70 @@ fn a_split_placeholder_copy_recovers_after_the_original_closes(cx: &mut TestAppC
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// On a case-sensitive filesystem `A.txt` and `a.txt` are different files: recovering the `A.txt`
+/// placeholder must not replace the healthy `a.txt` tab beside it. (On a case-insensitive filesystem
+/// the two names are the same file, so there is nothing distinct to protect.)
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn recovering_a_placeholder_leaves_a_case_variant_tab_alone(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("case-variant", "{}", cx);
+    let upper = dir.join("A.txt");
+    let lower = dir.join("a.txt");
+    std::fs::write(&upper, "created").unwrap();
+    std::fs::write(&lower, "lower").unwrap();
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let document = crate::editor::TextDocument::from_text("file", &lower, "lower", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        drop(settings);
+        workbench.editors.open(document, false);
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &upper, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+    });
+    let lower_model = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &lower).unwrap().model.clone());
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: upper.clone(), kind: ChangeType::Added }], cx);
+    });
+    cx.run_until_parked();
+    let upper_lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &upper).unwrap().document().lines.clone());
+    assert_eq!(upper_lines, ["created"], "the A.txt placeholder recovered");
+    let (lower_lines, lower_same) = workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.model("file", &lower).unwrap();
+        (editor.document().lines.clone(), std::rc::Rc::ptr_eq(&editor.model, &lower_model))
+    });
+    assert_eq!(lower_lines, ["lower"], "the a.txt tab keeps its own text");
+    assert!(lower_same, "the a.txt tab's model was not replaced");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An edit landing while the recovery read is pending is not overwritten by the disk text when it lands.
+#[gpui::test]
+fn an_edit_during_the_recovery_read_is_not_overwritten(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-during-recovery", "{}", cx);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "created").unwrap();
+    workbench.update(cx, |workbench, _| {
+        let settings = workbench.settings.lock().unwrap();
+        let mut document = crate::editor::TextDocument::from_text("file", &target, "", "utf8".into(), Some("plaintext"), &workbench.languages, &settings);
+        document.open_error = Some(crate::editor::OpenError::NotFound);
+        drop(settings);
+        workbench.editors.open(document, false);
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Added }], cx);
+    });
+    // A workspace edit lands on the placeholder before the queued read completes.
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_model("file", &target, "edited", false, cx);
+    });
+    cx.run_until_parked();
+    let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().document().lines.clone());
+    assert_eq!(lines, ["edited"], "the recovery did not replace the intervening edit with disk text");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn new_untitled_files_are_named_by_their_first_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("untitled", "{}", cx);

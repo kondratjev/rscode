@@ -1152,9 +1152,7 @@ impl Workbench {
         } else {
             self.text_files.orphaned.remove(path);
             self.reload_model(scheme, path.to_path_buf(), cx);
-            if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, path).is_some() {
-                let _ = self.read_conflict_resolution_model(scheme, path, cx);
-            }
+            self.refresh_conflict_resolution_model(scheme, path, cx);
             cx.notify();
         }
     }
@@ -1178,14 +1176,16 @@ impl Workbench {
         // FileUserDataProvider.handleFileChanges: a disk change reaches the `vscode-userdata` model of the path too.
         // Read once: a branch switch changes thousands of files, few of them open.
         let open: HashSet<PathBuf> = self.editors.all_editors().map(|model| model.document().path.clone()).collect();
-        let (matched, unmatched): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| open.contains(&change.path));
-        // A change at a path no model is open under can still name an open file through a link: those resolve
-        // on the background executor in one pass, instead of every open model being canonicalized here.
+        let (matched, _unmatched): (Vec<Change>, Vec<Change>) = changes.iter().cloned().partition(|change| open.contains(&change.path));
+        // A change can name an open file through a link (the registrar covered its flat watch): alias targets
+        // for the whole batch resolve on the background executor in one pass — each candidate canonicalized
+        // once into a by-resolved-path index — instead of a scan per change here on the foreground thread.
+        let alias_changes: Vec<Change> = changes;
         let candidates: Vec<(String, PathBuf)> = self.editors.all_editors().filter_map(|model| {
             let document = model.document();
             (on_disk(&document.scheme) && files::unc::is_unc_access_allowed(&document.path)).then(|| (document.scheme.clone(), document.path.clone()))
         }).collect();
-        if !unmatched.is_empty() && !candidates.is_empty() {
+        if !alias_changes.is_empty() && !candidates.is_empty() {
             let resolved_path = Self::resolved_path;
             cx.spawn(async move |workbench, cx| {
                 let resolved = cx.background_executor().spawn(async move {
@@ -1198,13 +1198,17 @@ impl Workbench {
                     }
                     let mut resolved = Vec::new();
                     let mut seen: HashSet<(String, PathBuf, bool)> = HashSet::new();
-                    for change in &unmatched {
+                    for change in &alias_changes {
                         if !files::unc::is_unc_access_allowed(&change.path) {
                             continue;
                         }
                         let Some(real) = resolved_path(&change.path) else { continue };
                         let deleted = change.kind == ChangeType::Deleted;
                         for (scheme, candidate) in by_resolved.get(&real).into_iter().flatten() {
+                            // The exact path's own handling below reloaded it already.
+                            if candidate == &change.path {
+                                continue;
+                            }
                             if seen.insert((scheme.clone(), candidate.clone(), deleted)) {
                                 resolved.push((scheme.clone(), candidate.clone(), deleted));
                             }
@@ -1225,36 +1229,6 @@ impl Workbench {
         }
         let resources = matched.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
         for (scheme, change) in resources {
-                        // The delivering watch may name the file by a folder path while an open model addresses it through a
-            // link into that folder (the registrar covered the alias's flat watch). Resolving which models those
-            // are touches the filesystem, so it runs on the background executor, never in this foreground update;
-            // the resolved targets are rechecked on the foreground thread before they are applied.
-            if files::unc::is_unc_access_allowed(&change.path) {
-                let candidates: Vec<PathBuf> = self.editors.all_editors().filter_map(|model| {
-                    let document = model.document();
-                    (document.scheme == scheme && document.path != change.path && files::unc::is_unc_access_allowed(&document.path)).then(|| document.path.clone())
-                }).collect();
-                if !candidates.is_empty() {
-                    let event_path = change.path.clone();
-                    let deleted = change.kind == ChangeType::Deleted;
-                    let resolved_path = Self::resolved_path;
-                    cx.spawn(async move |workbench, cx| {
-                        let resolved = cx.background_executor().spawn(async move {
-                            let Some(real) = resolved_path(&event_path) else { return Vec::new() };
-                            candidates.into_iter().filter(|candidate| resolved_path(candidate).is_some_and(|resolved| resolved == real)).collect::<Vec<_>>()
-                        }).await;
-                        if resolved.is_empty() {
-                            return;
-                        }
-                        drop(workbench.update(cx, |workbench, cx| {
-                            for path in resolved {
-                                workbench.apply_resolved_alias(scheme, &path, deleted, cx);
-                            }
-                        }));
-                    })
-                    .detach();
-                }
-            }
             let path = change.path.clone();
             let Some(model) = self.editors.model(scheme, &path) else { continue };
             // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.
@@ -1274,9 +1248,7 @@ impl Workbench {
                     if !dirty {
                         self.reload_model(scheme, path.clone(), cx);
                     }
-                    if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &path).is_some() {
-                        let _ = self.read_conflict_resolution_model(scheme, &path, cx);
-                    }
+                    self.refresh_conflict_resolution_model(scheme, &path, cx);
                 }
                 ChangeType::Deleted if !self.text_files.orphaned.contains(&path) => {
                     cx.spawn(async move |workbench, cx| {
